@@ -14,6 +14,7 @@ Dipendenze:
 """
 
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -586,10 +587,11 @@ class TerminalWidget(Gtk.Box):
         self._avvia_latenza()
 
         # Registra startup_cmd se presente nel comando SSH
-        import re as _re
-        m = _re.search(r"-t '(.+?);\s*exec \$SHELL", comando)
-        if m:
-            self._registra_comando(m.group(1), sorgente="startup_cmd")
+        coda = "; exec $SHELL -l"
+        if comando.rstrip().endswith(coda + "'"):
+            with contextlib.suppress(ValueError):
+                remoto = shlex.split(comando)[-1]
+                self._registra_comando(remoto.removesuffix(coda), sorgente="startup_cmd")
 
     def avvia_locale(self):
         """Avvia la shell di login dell'utente."""
@@ -729,15 +731,20 @@ class TerminalWidget(Gtk.Box):
         if self._expect_cleanup:
             self._expect_cleanup()
         compiled = []
-        timeout_s = 0.0
         for r in rules:
             pat = r.get("pattern", "")
             cmd = r.get("command", "")
-            max_t = int(r.get("max_trigger", 1))
-            delay = max(0.05, float(r.get("delay", 0.5)))
+            try:
+                max_t = int(r.get("max_trigger", 1))
+                delay = max(0.05, float(r.get("delay", 0.5)))
+                pat_re = _re.compile(pat, _re.MULTILINE)
+            except (TypeError, ValueError, _re.error) as e:
+                # Una regola scritta male non deve impedire la connessione.
+                _log.warning("Regola expect ignorata (%r): %s", pat, e)
+                continue
             if pat and cmd:
                 compiled.append({
-                    "re": _re.compile(pat, _re.MULTILINE),
+                    "re": pat_re,
                     "skip_re": (_re.compile(r["skip_pattern"], _re.MULTILINE)
                                 if r.get("skip_pattern") else None),
                     "command": cmd,
@@ -746,8 +753,8 @@ class TerminalWidget(Gtk.Box):
                     "sent": 0,
                     "last_prompt": None,
                     "stop_on_prompt": bool(r.get("stop_on_prompt", False)),
+                    "timeout": float(r.get("timeout", 0) or 0),
                 })
-                timeout_s = max(timeout_s, float(r.get("timeout", 0) or 0))
 
         if not compiled:
             return
@@ -774,16 +781,23 @@ class TerminalWidget(Gtk.Box):
 
         self._expect_cleanup = _cleanup
 
+        def _invia_ritardato(cmd, pid):
+            # Il processo puo' essere terminato (o ripartito) nel frattempo.
+            if self._pid == pid and not self._stato_terminato:
+                self._vte.feed_child(cmd.encode("utf-8"))
+            return False
+
         def _do_check():
             _timer_id[0] = None
             if _done[0]:
                 return False
             # Limite temporale: un prompt tardivo (sudo, ssh successivo) non
-            # deve più ricevere la credenziale della connessione.
-            if timeout_s and (_time.monotonic() - _start) > timeout_s:
-                _log.debug("Watcher expect scaduto dopo %.0fs", timeout_s)
-                _cleanup()
-                return False
+            # deve più ricevere la credenziale della connessione. Riguarda solo
+            # le regole con timeout: quelle dell'utente restano attive.
+            trascorsi = _time.monotonic() - _start
+            for c in compiled:
+                if c["timeout"] and trascorsi > c["timeout"]:
+                    c["sent"] = c["max_trigger"]
             active = any(c["sent"] < c["max_trigger"] for c in compiled)
             if not active:
                 _cleanup()
@@ -797,11 +811,12 @@ class TerminalWidget(Gtk.Box):
             # Si controlla solo l'ultima riga, altrimenti un banner che
             # termina con '#' o '%' fermerebbe il watcher troppo presto.
             ultima_riga = tail.rsplit("\n", 1)[-1]
-            if any(c["stop_on_prompt"] for c in compiled) \
-                    and _prompt_re.search(ultima_riga):
-                _log.debug("Prompt di shell rilevato: watcher expect fermato")
-                _cleanup()
-                return False
+            if any(c["stop_on_prompt"] and c["sent"] < c["max_trigger"]
+                   for c in compiled) and _prompt_re.search(ultima_riga):
+                _log.debug("Prompt di shell rilevato: credenziali disattivate")
+                for c in compiled:
+                    if c["stop_on_prompt"]:
+                        c["sent"] = c["max_trigger"]
 
             for c in compiled:
                 if c["sent"] >= c["max_trigger"]:
@@ -826,7 +841,11 @@ class TerminalWidget(Gtk.Box):
                 cmd = c["command"]
                 if not cmd.endswith("\n"):
                     cmd += "\n"
-                self._vte.feed_child(cmd.encode("utf-8"))
+                if c["stop_on_prompt"]:
+                    self._vte.feed_child(cmd.encode("utf-8"))
+                else:
+                    GLib.timeout_add(int(c["delay"] * 1000), _invia_ritardato,
+                                     cmd, self._pid)
             if not any(c["sent"] < c["max_trigger"] for c in compiled):
                 # Tutte le regole hanno raggiunto max_trigger: chiudi subito
                 # il watcher (niente invii su prompt successivi).
@@ -1256,7 +1275,10 @@ class TerminalWidget(Gtk.Box):
         percorso = self._percorso_corrente()
         if not percorso:
             return
-        if self._cwd_uri.startswith("file:"):
+        # In SSH/mosh la directory (OSC 7) e' quella del server, anche se l'URI
+        # inizia con file: va aperta nel pannello remoto, non sul PC locale.
+        if (self._cwd_uri.startswith("file:")
+                and self._ssh_protocol not in ("ssh", "mosh")):
             try:
                 from gi.repository import Gio
                 Gio.AppInfo.launch_default_for_uri(self._cwd_uri, None)
@@ -1759,5 +1781,4 @@ class TerminalWidget(Gtk.Box):
 # ---------------------------------------------------------------------------
 
 def _shell_quote(s: str) -> str:
-    import shlex
     return shlex.quote(s)

@@ -1,6 +1,7 @@
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
+import os
 import shutil
 import config_manager
 from translations import t
@@ -10,7 +11,9 @@ class DepsConfigDialog(Gtk.Dialog):
         super().__init__(title=t("deps.title"), transient_for=parent, modal=True)
         self.set_default_size(600, 400)
         self._settings = config_manager.load_settings()
-        self._custom_paths = self._settings.get("tool_paths", {})
+        # Copia: load_settings() restituisce la cache condivisa e Annulla non
+        # deve lasciarvi i percorsi modificati.
+        self._custom_paths = dict(self._settings.get("tool_paths") or {})
 
         self._tools = {
             "ssh": "SSH client", "scp": "SCP", "sftp": "SFTP client",
@@ -61,9 +64,9 @@ class DepsConfigDialog(Gtk.Dialog):
         for cmd_id, desc in self._tools.items():
             # Se l'utente ha salvato un percorso, usa quello, altrimenti shutil.which
             custom = self._custom_paths.get(cmd_id, "")
-            detected = custom if custom else (shutil.which(cmd_id) or t("deps.not_found"))
-            icon = "✓" if (custom or shutil.which(cmd_id)) else "✗"
-            self._store.append([icon, desc, cmd_id, custom, cmd_id])
+            trovato = shutil.which(os.path.expanduser(custom) if custom else cmd_id)
+            rilevato = trovato or t("deps.not_found")
+            self._store.append(["✓" if trovato else "✗", desc, rilevato, custom, cmd_id])
 
     def _on_path_edited(self, renderer, path, new_text):
         it = self._store.get_iter(path)

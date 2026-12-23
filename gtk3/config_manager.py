@@ -86,16 +86,12 @@ def load_profiles() -> dict:
         save_settings(s)
 
     try:
-        with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
-            profili = json.load(f)
-    except json.JSONDecodeError:
-        from pcm_logging import get_logger
-        _log = get_logger(__name__)
-        _log.warning("connections.json corrotto o illeggibile. Le sessioni non sono state caricate.")
-        # Un sentinella con valori non-dict (es. {"_corrupted": True}) fa
-        # crashare i consumatori che danno per scontato profili dict-format.
-        _invalidate_caches()
-        return {}
+        profili = _load_json_or_recover(SESSIONS_FILE, "connections")
+        if profili is None:
+            # Nessun backup utilizzabile: il file danneggiato è stato comunque
+            # messo da parte, quindi ripartire da vuoto non distrugge nulla.
+            _invalidate_caches()
+            return {}
     except FileNotFoundError:
         _invalidate_caches()
         return {}
@@ -135,6 +131,38 @@ def load_profiles() -> dict:
     return profili
 
 
+# Proprietà del template stesso, prive di senso su chi ne eredita i valori.
+_NOT_INHERITED = frozenset({"is_template", "template_name", "favorite"})
+
+
+def _strip_inherited(profile: dict, profiles: dict) -> dict:
+    """Copia del profilo senza metadati runtime né valori ancora ereditati."""
+    clean = {k: v for k, v in profile.items() if not k.startswith("_inherits_")}
+    template_name = profile.get("_inherits_from")
+    template = profiles.get(template_name)
+    # Se il template è sparito o il profilo è stato scollegato, i valori
+    # ereditati vanno materializzati: sono l'unica copia rimasta.
+    if (template_name and profile.get("template_name") == template_name
+            and isinstance(template, dict) and template.get("is_template")):
+        for k, v in (profile.get("_inherits_values") or {}).items():
+            if k in clean and clean[k] == v:
+                del clean[k]
+    return clean
+
+
+def _discarded_profiles() -> dict:
+    """Voci su disco che validate_profiles() scarta (es. plugin disattivato).
+
+    Non sono visibili nell'interfaccia, quindi chi salva non può averle
+    eliminate di proposito: vanno riscritte così come sono."""
+    raw = _read_json(SESSIONS_FILE, {})
+    if not raw:
+        return {}
+    from protocols import validate_profiles
+    valid = validate_profiles(raw)
+    return {nome: p for nome, p in raw.items() if nome not in valid}
+
+
 def _resolve_template_inheritance(profiles: dict) -> dict:
     """Resolve template inheritance, including chains, without mutating input."""
     templates = {n: d for n, d in profiles.items()
@@ -160,9 +188,14 @@ def _resolve_template_inheritance(profiles: dict) -> dict:
 
         resolving.add(name)
         parent = resolve(template_name)
-        merged = dict(parent)
-        merged.update(data)
+        inherited = {k: v for k, v in parent.items()
+                     if k not in data and k not in _NOT_INHERITED
+                     and not k.startswith("_inherits_")}
+        merged = {**inherited, **data}
         merged["_inherits_from"] = template_name
+        # Ricorda cosa arriva dal template: save_profiles() non lo scrive nel
+        # figlio, altrimenti il primo salvataggio spezzerebbe l'ereditarietà.
+        merged["_inherits_values"] = inherited
         resolving.discard(name)
         resolved[name] = merged
         return merged
@@ -185,12 +218,12 @@ def save_profiles(profiles: dict) -> bool:
     Se la cifratura è attiva e sbloccata, cifra automaticamente user/password
     prima di scrivere su disco.
     """
-    clean_profiles = {}
-    for nome, p in profiles.items():
-        if isinstance(p, dict):
-            clean_profiles[nome] = {k: v for k, v in p.items() if not k.startswith("_inherits_")}
-        else:
-            clean_profiles[nome] = p
+    clean_profiles = {
+        nome: _strip_inherited(p, profiles) if isinstance(p, dict) else p
+        for nome, p in profiles.items()
+    }
+    for nome, p in _discarded_profiles().items():
+        clean_profiles.setdefault(nome, p)
 
     cm = _crypto()
     if cm and cm.is_enabled():
@@ -204,7 +237,8 @@ def save_profiles(profiles: dict) -> bool:
             )
             return False
         try:
-            to_save = {nome: cm.encrypt_profile(p) for nome, p in clean_profiles.items()}
+            to_save = {nome: cm.encrypt_profile(p) if isinstance(p, dict) else p
+                       for nome, p in clean_profiles.items()}
         except Exception as e:
             _get_log(__name__).error("Cifratura fallita, salvataggio annullato: %s", e)
             return False
@@ -384,6 +418,11 @@ DEFAULT_SETTINGS = {
 }
 
 
+def load_raw_profiles() -> dict:
+    """Sessioni esattamente come sono su disco (non validate né decifrate)."""
+    return _read_json(SESSIONS_FILE, {})
+
+
 def load_settings() -> dict:
     global _cache_settings
     if _cache_settings is not None:
@@ -394,9 +433,8 @@ def load_settings() -> dict:
         _cache_settings = copy.deepcopy(DEFAULT_SETTINGS)
         return copy.deepcopy(DEFAULT_SETTINGS)
     try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-            saved = json.load(f)
-        merged = _deep_merge(DEFAULT_SETTINGS, saved)
+        saved = _load_json_or_recover(SETTINGS_FILE, "pcm_settings")
+        merged = _deep_merge(DEFAULT_SETTINGS, saved or {})
         _cache_settings = merged
         return merged
     except Exception as e:
@@ -470,7 +508,7 @@ def cleanup_stale_temp_files(max_age_seconds: int = 86400) -> int:
         return 0
     now = time.time()
     removed = 0
-    prefixes = (".pcm_ask_", "pcm_vnc_", "pcm_sftp_")
+    prefixes = (".pcm_ask_", "pcm_vnc_", "pcm_sftp_", "pcm_lftp_", "pcm_ftp_")
     try:
         names = os.listdir(cache)
     except OSError:
@@ -545,12 +583,64 @@ def _backup_config_file(path: str, stem: str) -> None:
         _get_log(__name__).warning("Impossibile creare backup di %s: %s", path, exc)
 
 
+def _backup_dirs(path: str) -> list[str]:
+    """Cartelle in cui cercare i backup: quella predefinita e quella scelta."""
+    dirs = [os.path.join(os.path.dirname(path), "backups")]
+    if isinstance(_cache_settings, dict) or path != SETTINGS_FILE:
+        settings = _cache_settings if isinstance(_cache_settings, dict) else _read_json(
+            SETTINGS_FILE, {})
+        backups = settings.get("backups", {})
+        custom = str(backups.get("directory", "") or "").strip() if isinstance(backups, dict) else ""
+        if custom:
+            dirs.append(os.path.expanduser(custom))
+    return dirs
+
+
+def _load_json_or_recover(path: str, stem: str) -> dict | None:
+    """Legge un file di configurazione; se è danneggiato lo mette da parte e
+    ripristina il backup valido più recente.
+
+    Senza la copia, il primo salvataggio successivo sovrascriverebbe il file
+    danneggiato cancellando per sempre sessioni (o il sale della cifratura).
+    Ritorna None se il file è danneggiato e non esistono backup validi."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, dict):
+            return data
+        reason = "la radice non è un oggetto JSON"
+    except ValueError as e:   # JSONDecodeError e UnicodeDecodeError
+        reason = str(e)
+
+    log = _get_log(__name__)
+    backup_dir = os.path.join(os.path.dirname(path), "backups")
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    copy_path = os.path.join(backup_dir, f"{stem}.corrupt-{digest}.json")
+    if not os.path.exists(copy_path):
+        os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+        fd = os.open(copy_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+    log.error("%s danneggiato (%s): copia conservata in %s", path, reason, copy_path)
+
+    candidates = [b for d in _backup_dirs(path)
+                  for b in glob.glob(os.path.join(glob.escape(d), f"{stem}-*.json"))]
+    for candidate in sorted(candidates, key=os.path.getmtime, reverse=True):
+        data = _read_json(candidate, {})
+        if data:
+            _write_json_secure(path, data)
+            log.warning("%s ripristinato dal backup %s", path, candidate)
+            return data
+    return None
+
+
 def _read_json(path: str, default: dict) -> dict:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else copy.deepcopy(default)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return copy.deepcopy(default)
 
 
@@ -584,9 +674,12 @@ def replace_crypto_state(profiles: dict, settings: dict) -> bool:
     old_profiles = _read_json(SESSIONS_FILE, {})
     old_settings = _read_json(SETTINGS_FILE, DEFAULT_SETTINGS)
     transaction = {"profiles": old_profiles, "settings": old_settings}
+    # Un file sessioni mancante deve restare tale: è il segnale di primo avvio.
+    write_profiles = bool(profiles) or os.path.exists(SESSIONS_FILE)
     try:
         _write_json_secure(CRYPTO_TRANSACTION_FILE, transaction)
-        _write_json_secure(SESSIONS_FILE, profiles)
+        if write_profiles:
+            _write_json_secure(SESSIONS_FILE, profiles)
         _write_json_secure(SETTINGS_FILE, settings)
         os.unlink(CRYPTO_TRANSACTION_FILE)
         _invalidate_caches()
@@ -738,6 +831,24 @@ def delete_workspace(nome: str):
     save_settings(s)
 
 
+def rename_session_refs(vecchio: str, nuovo: str):
+    """Aggiorna recenti, statistiche, workspace e cluster che citano per nome
+    una sessione appena rinominata."""
+    s = load_settings()
+    for r in s.get("recent_sessions", []):
+        if isinstance(r, dict) and r.get("name") == vecchio:
+            r["name"] = nuovo
+    stat = s.get("session_stats", {})
+    if vecchio in stat:
+        stat[nuovo] = stat.pop(vecchio)
+    elenchi = [v for v in s.get("workspaces", {}).values() if isinstance(v, list)]
+    elenchi += [c["sessions"] for c in s.get("saved_clusters", {}).values()
+                if isinstance(c, dict) and isinstance(c.get("sessions"), list)]
+    for elenco in elenchi:
+        elenco[:] = [nuovo if n == vecchio else n for n in elenco]
+    save_settings(s)
+
+
 def remove_recent(nome: str):
     """Rimuove una singola sessione dalla lista dei recenti."""
     s = load_settings()
@@ -771,12 +882,13 @@ def toggle_favorite(nome: str) -> dict | None:
     profili = load_profiles()
     if nome not in profili or not isinstance(profili[nome], dict):
         return None
-    if profili[nome].get("favorite"):
-        profili[nome].pop("favorite", None)
-    else:
-        profili[nome]["favorite"] = True
-    save_profiles(profili)
-    return profili
+    # Lavora su una copia: load_profiles() restituisce la cache, che non deve
+    # mostrare un preferito mai arrivato su disco.
+    profilo = dict(profili[nome])
+    if not profilo.pop("favorite", None):
+        profilo["favorite"] = True
+    profili = {**profili, nome: profilo}
+    return profili if save_profiles(profili) else None
 
 
 def clear_recent():

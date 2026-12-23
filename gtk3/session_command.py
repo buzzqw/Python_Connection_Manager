@@ -3,10 +3,12 @@ session_command.py - Costruisce i comandi shell per ogni tipo di sessione PCM.
 Supporta: SSH, Telnet, SFTP, RDP, VNC, SSH Tunnel, Mosh, Seriale.
 """
 
+import functools
 import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 from urllib.parse import quote
 from typing import Optional, Tuple
 import config_manager
@@ -61,7 +63,6 @@ def _write_private_script(contents: str, prefix: str) -> str:
     credenziali embedded nella stringa (es. URI ftp://user:pass@host)
     resterebbero visibili a chiunque sulla macchina tramite 'ps aux' /
     /proc/<pid>/cmdline per tutta la durata del processo."""
-    import tempfile
     _dir = os.path.join(os.path.expanduser("~"), ".cache", "pcm")
     try:
         os.makedirs(_dir, mode=0o700, exist_ok=True)
@@ -189,6 +190,24 @@ def _resolve_sftp_ftp(p: dict, ft_sub: str) -> tuple:
 # Protocol Builders
 # ---------------------------------------------------------------------------
 
+def host_uri(host: str) -> str:
+    """Host per forme "host:porta" e URI: gli IPv6 letterali vanno tra quadre."""
+    host = str(host or "")
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+@functools.lru_cache(maxsize=4)
+def _legacy_hostkey_algs(ssh_exe: str) -> str:
+    """ssh-dss e' stato rimosso da OpenSSH 10: chiederlo fa terminare ssh con
+    "Bad key types" prima ancora di connettersi."""
+    try:
+        out = subprocess.run([ssh_exe, "-Q", "key"], capture_output=True,
+                             text=True, timeout=5).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        out = []
+    return "+ssh-rsa,ssh-dss" if "ssh-dss" in out else "+ssh-rsa"
+
+
 def _build_ssh(p: dict) -> str:
     host  = p.get("host", "")
     user  = p.get("user", "")
@@ -215,9 +234,9 @@ def _build_ssh(p: dict) -> str:
     args += [_q(a) if " " in a else a for a in multiplex_args(p)]
 
     if p.get("jump_host"):
-        jhost = p.get('jump_host', '')
+        jhost = host_uri(p.get('jump_host', ''))
         juser = p.get('jump_user', '')
-        jport = p.get('jump_port', '22')
+        jport = p.get('jump_port') or '22'
         jtarget = _q(f"{juser}@{jhost}:{jport}") if juser else _q(f"{jhost}:{jport}")
         args.append(f"-J {jtarget}")
 
@@ -227,7 +246,7 @@ def _build_ssh(p: dict) -> str:
     if p.get("legacy_cipher"):
         args.append("-o Ciphers=+aes128-cbc,aes256-cbc,3des-cbc")
     if p.get("legacy_hostkey"):
-        args.append("-o HostKeyAlgorithms=+ssh-rsa,ssh-dss")
+        args.append(f"-o HostKeyAlgorithms={_legacy_hostkey_algs(_get_tool('ssh'))}")
     if p.get("legacy_mac"):
         args.append("-o MACs=+hmac-sha1,hmac-md5")
     if p.get("legacy_pubkey"):
@@ -266,14 +285,15 @@ def _build_telnet(p: dict) -> str:
 
 
 def _build_sftp(p: dict) -> str:
-    host = p.get("host", "")
+    host = host_uri(p.get("host", ""))
     port = str(p.get("port") or "22").strip()
     user = p.get("user", "")
     return f"sftp://{quote(str(user), safe='')}@{host}:{port}"
 
 
 def _build_ftp(p: dict, modalita: str = "browser_int") -> str:
-    host   = p.get("host", "")
+    raw_host = p.get("host", "")
+    host   = host_uri(raw_host)
     port   = str(p.get("port") or "21").strip()
     user   = p.get("user", "")
     pwd    = p.get("password", "")
@@ -301,18 +321,18 @@ def _build_ftp(p: dict, modalita: str = "browser_int") -> str:
         elif _tool_exists("ftp"):
             ftp_exe = _get_tool("ftp")
             if user and pwd:
-                script = f"open {host} {port}\nuser {user} {pwd}\nbinary\n"
+                script = f"open {raw_host} {port}\nuser {user} {pwd}\nbinary\n"
                 script_path = _write_private_script(script, "pcm_ftp_")
                 return (f"{_q(ftp_exe)} -n < {_q(script_path)}"
                         f"; _pcm_status=$?; rm -f -- {_q(script_path)}; (exit $_pcm_status)")
-            return f"{_q(ftp_exe)} {_q(host)} {_q(port)}"
+            return f"{_q(ftp_exe)} {_q(raw_host)} {_q(port)}"
         else:
             return "bash -c 'echo \"lftp non trovato.\"; sleep 5'"
     return uri
 
 
 def _build_sftp_uri(p: dict, modalita: str = "browser_ext") -> str:
-    host = p.get("host", "")
+    host = host_uri(p.get("host", ""))
     port = str(p.get("port") or "22").strip()
     user = p.get("user", "")
     uri = (f"sftp://{quote(str(user), safe='')}@{host}:{port}"
@@ -327,7 +347,7 @@ def _build_sftp_uri(p: dict, modalita: str = "browser_ext") -> str:
 
 
 def _build_sftp_cli(p: dict) -> str:
-    host = p.get("host", "")
+    host = host_uri(p.get("host", ""))
     port = str(p.get("port") or "22").strip()
     user = p.get("user", "")
     pkey = p.get("private_key", "").strip()
@@ -360,7 +380,7 @@ def _build_rdp(p: dict) -> str:
     rdp_widget.build_rdp_args, unica fonte di verità per gli argomenti."""
     client = p.get("rdp_client", "xfreerdp3")
     if client not in ("xfreerdp", "xfreerdp3", "rdesktop"):
-        host, port = p.get("host", ""), str(p.get("port") or "3389").strip()
+        host, port = host_uri(p.get("host", "")), str(p.get("port") or "3389").strip()
         return f"{_q(_get_tool(client))} {_q(f'{host}:{port}')}"
 
     from rdp_widget import build_rdp_args
@@ -385,7 +405,6 @@ def _build_vnc(p: dict) -> str:
     endpoint = f"{host}::{port}"
 
     def _passwd_wrap(exe, extra="", password_option="-passwd", obfuscate=True):
-        import tempfile
         contents = _vnc_obfuscate_password(pwd) if obfuscate else pwd.encode("utf-8")
         if contents is None:
             # vncpasswd non disponibile: niente file password. Scriverlo in
@@ -434,10 +453,10 @@ def _build_vnc(p: dict) -> str:
         return f"{_q(exe)} {extra}{_q(endpoint)}"
 
     elif client == "remmina":
-        return f"{_q(_get_tool('remmina'))} -c {_q(f'vnc://{host}:{port}')}"
+        return f"{_q(_get_tool('remmina'))} -c {_q(f'vnc://{host_uri(host)}:{port}')}"
 
     elif client == "krdc":
-        return f"{_q(_get_tool('krdc'))} {_q(f'vnc://{host}:{port}')}"
+        return f"{_q(_get_tool('krdc'))} {_q(f'vnc://{host_uri(host)}:{port}')}"
 
     else:
         exe = _get_tool(client)
@@ -506,9 +525,9 @@ def _build_mosh(p: dict) -> str:
     if pkey and os.path.exists(pkey):
         ssh_args.append(f"-i {_q(pkey)}")
     if p.get("jump_host"):
-        jhost = p.get("jump_host", "")
+        jhost = host_uri(p.get("jump_host", ""))
         juser = p.get("jump_user", "")
-        jport = p.get("jump_port", "22")
+        jport = p.get("jump_port") or "22"
         jump_target = f"{juser}@{jhost}:{jport}" if juser else f"{jhost}:{jport}"
         ssh_args.append(f"-J {_q(jump_target)}")
     args = [f"--ssh={shlex.quote(' '.join(ssh_args))}"]
@@ -555,6 +574,63 @@ def _strict_host_check(profile: dict) -> bool:
     return profile.get("strict_host", default)
 
 
+def ssh_connect_kwargs(profile: dict, timeout: int = 10, port=None) -> dict:
+    """Argomenti per SSHClient.connect() a partire da un profilo sessione.
+
+    Chiave e password vanno passate insieme: Paramiko usa la password anche
+    come passphrase della chiave, e ricade sull'autenticazione a password se
+    il server rifiuta la chiave (come fa ssh da terminale)."""
+    kwargs = {
+        "hostname": str(profile.get("host", "")).strip("[]"),
+        "port": int(port or profile.get("port") or 22),
+        "username": profile.get("user", ""),
+        "timeout": timeout,
+    }
+    key = os.path.expanduser(str(profile.get("private_key") or ""))
+    if key and os.path.isfile(key):
+        kwargs["key_filename"] = key
+    if profile.get("password"):
+        kwargs["password"] = profile["password"]
+    return kwargs
+
+
+def load_known_hosts(client):
+    """Carica ~/.ssh/known_hosts anche se contiene righe @cert-authority/@revoked.
+
+    OpenSSH le ammette, Paramiko no: load_system_host_keys() solleverebbe
+    InvalidHostKey e ogni funzione SFTP/monitor resterebbe inutilizzabile.
+    Le chiavi revocate non vengono mai caricate come fidate."""
+    import paramiko
+    path = os.path.expanduser("~/.ssh/known_hosts")
+    try:
+        client.load_system_host_keys()
+        return
+    except (paramiko.SSHException, paramiko.hostkeys.InvalidHostKey) as e:
+        _log.debug("known_hosts con righe non interpretabili da Paramiko: %s", e)
+
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    revoked = {parts[3] for line in lines
+               if (parts := line.split())[:1] == ["@revoked"] and len(parts) > 3}
+    valid = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or line.startswith(("#", "@")) or parts[2] in revoked:
+            continue
+        try:
+            if paramiko.hostkeys.HostKeyEntry.from_line(line):
+                valid.append(line)
+        except Exception as e:
+            _log.debug("Riga di known_hosts ignorata: %s", e)
+    fd, tmp = tempfile.mkstemp(prefix="pcm_known_hosts_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(valid) + "\n")
+        client.load_system_host_keys(tmp)
+    finally:
+        os.unlink(tmp)
+
+
 def make_ssh_client(profile: dict, confirm_host_key=None):
     """Crea un paramiko.SSHClient con gestione sicura delle host key.
 
@@ -583,24 +659,23 @@ def make_ssh_client(profile: dict, confirm_host_key=None):
             except Exception as e:
                 _log.debug("Aggiunta host key in memoria fallita per %s: %s",
                            hostname, e)
-            # ...e la persiste in known_hosts SENZA azzerare le chiavi già
-            # presenti. HostKeys.save() apre il file in "w": salvare solo
-            # client.get_host_keys() (che è vuoto finché si usa
-            # load_system_host_keys()) troncherebbe l'intero known_hosts
-            # dell'utente. Va quindi ricaricato il file prima di riscriverlo.
+            # ...e la aggiunge in coda a known_hosts, come fa ssh. Riscrivere il
+            # file con HostKeys.save() eliminerebbe commenti e righe che
+            # Paramiko non interpreta (@cert-authority, @revoked, ...).
+            path = os.path.expanduser("~/.ssh/known_hosts")
             try:
-                path = os.path.expanduser("~/.ssh/known_hosts")
-                host_keys = type(client.get_host_keys())()
-                if os.path.exists(path):
-                    host_keys.load(path)
-                host_keys.add(hostname, key.get_name(), key)
                 os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-                host_keys.save(path)
+                with open(path, "ab+") as f:
+                    if f.tell() > 0:
+                        f.seek(-1, os.SEEK_END)
+                        if f.read(1) != b"\n":
+                            f.write(b"\n")
+                    f.write(f"{hostname} {key.get_name()} {key.get_base64()}\n".encode())
             except Exception as e:
                 _log.warning("Impossibile aggiornare %s: %s", path, e)
 
     client = paramiko.SSHClient()
-    client.load_system_host_keys()
+    load_known_hosts(client)
     if _strict_host_check(profile):
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
     else:
@@ -752,6 +827,20 @@ def _get_custom_tool(category: str, label: str) -> dict | None:
         if entry.get("label") == label:
             return entry
     return None
+
+
+def argv_terminale_esterno(term: str, script: str) -> list[str]:
+    """Comando per eseguire *script* con bash in un terminale esterno."""
+    nome = term.lower()
+    if "xfce4-terminal" in nome:
+        return [term, f"--command=bash -c {shlex.quote(script)}"]
+    if "gnome-terminal" in nome or "mate-terminal" in nome:
+        return [term, "--", "bash", "-c", script]
+    if "tilix" in nome:
+        return [term, "-e", f"bash -c {shlex.quote(script)}"]
+    if "kitty" in nome or "foot" in nome:
+        return [term, "bash", "-c", script]
+    return [term, "-e", "bash", "-c", script]
 
 
 def installed_tools(category: str) -> list[str]:

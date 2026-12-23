@@ -8,7 +8,7 @@ Includes an expandable advanced options section with protocol-specific fields.
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
+from gi.repository import GLib, Gtk
 
 from translations import t
 import protocols
@@ -39,25 +39,20 @@ class QuickConnectDialog(Gtk.Dialog):
         self._grid.set_column_spacing(8)
         self._row = 0
 
-        def _lbl(txt):
-            l = Gtk.Label(label=txt)
-            l.set_xalign(1.0)
-            return l
+        def _nascondibile(*widgets):
+            """show_all() non deve far riapparire le righe nascoste."""
+            for w in widgets:
+                w.show_all()
+                w.set_no_show_all(True)
 
         def _add_row(label, widget):
-            self._grid.attach(_lbl(label), 0, self._row, 1, 1)
+            lbl = Gtk.Label(label=label)
+            lbl.set_xalign(1.0)
+            self._grid.attach(lbl, 0, self._row, 1, 1)
             self._grid.attach(widget, 1, self._row, 1, 1)
             self._row += 1
-            return widget
-
-        def _add_row_full(label, widget):
-            self._grid.attach(_lbl(label), 0, self._row, 1, 1)
-            self._grid.attach(widget, 1, self._row, 1, 1)
-            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-            box.pack_start(Gtk.Label(label=label), False, False, 0)
-            box.pack_start(widget, True, True, 0)
-            self._row += 1
-            return widget
+            _nascondibile(lbl, widget)
+            return (lbl, widget)
 
         self._combo_proto = Gtk.ComboBoxText()
         for k in protocols.PROTOCOLS:
@@ -92,82 +87,55 @@ class QuickConnectDialog(Gtk.Dialog):
         # ── Opzioni avanzate (expander) ────────────────────────────────
         exp = Gtk.Expander(label=t("quickconn.advanced"))
         exp.set_margin_top(4)
-        adv_grid = Gtk.Grid()
-        adv_grid.set_row_spacing(6)
-        adv_grid.set_column_spacing(8)
-        adv_grid.set_margin_start(8)
-        adv_grid.set_margin_end(8)
-        adv_grid.set_margin_top(4)
-        adv_grid.set_margin_bottom(4)
-
-        adv_row = [0]
-
-        def _adv_lbl(txt):
-            l = Gtk.Label(label=txt)
-            l.set_xalign(1.0)
-            return l
+        adv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        adv.set_margin_start(8)
+        adv.set_margin_end(8)
+        adv.set_margin_top(4)
+        adv.set_margin_bottom(4)
 
         def _adv_add(label, widget):
-            adv_grid.attach(_adv_lbl(label), 0, adv_row[0], 1, 1)
-            adv_grid.attach(widget, 1, adv_row[0], 1, 1)
-            adv_row[0] += 1
+            riga = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            if label:
+                riga.pack_start(Gtk.Label(label=label), False, False, 0)
+            riga.pack_start(widget, True, True, 0)
+            adv.pack_start(riga, False, False, 0)
+            _nascondibile(riga)
+            return riga
 
-        # SSH
-        self._chk_ssh_pkey = Gtk.CheckButton(label=t("sd.private_key"))
+        # SSH / SFTP
         self._entry_ssh_pkey = Gtk.Entry()
         self._entry_ssh_pkey.set_placeholder_text("~/.ssh/id_ed25519")
-        self._entry_ssh_pkey.set_sensitive(False)
-        self._entry_ssh_pkey.set_hexpand(True)
-        _pkey_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        _pkey_box.pack_start(self._chk_ssh_pkey, False, False, 0)
-        _pkey_box.pack_start(self._entry_ssh_pkey, True, True, 0)
-        self._row_adv_pkey = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        self._row_adv_pkey.pack_start(_adv_lbl(t("sd.private_key")), False, False, 0)
-        self._row_adv_pkey.pack_start(_pkey_box, True, True, 0)
-
-        self._chk_ssh_pkey.connect("toggled", lambda b: self._entry_ssh_pkey.set_sensitive(b.get_active()))
-        _adv_add("", self._row_adv_pkey)
+        self._adv_pkey = _adv_add(t("sd.private_key"), self._entry_ssh_pkey)
 
         # RDP
         self._chk_rdp_fs = Gtk.CheckButton(label=t("sd.rdp.fullscreen"))
         self._chk_rdp_fs.set_active(True)
-        self._row_adv_rdp_fs = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self._row_adv_rdp_fs.pack_start(self._chk_rdp_fs, False, False, 0)
-        _adv_add("", self._row_adv_rdp_fs)
+        self._adv_rdp_fs = _adv_add("", self._chk_rdp_fs)
 
         # VNC
         self._chk_vnc_internal = Gtk.CheckButton(label=t("sd.vnc.novnc"))
-        self._row_adv_vnc_int = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self._row_adv_vnc_int.pack_start(self._chk_vnc_internal, False, False, 0)
-        _adv_add("", self._row_adv_vnc_int)
+        self._adv_vnc_int = _adv_add("", self._chk_vnc_internal)
 
         # Seriale
         self._entry_serial_dev = Gtk.Entry()
         self._entry_serial_dev.set_text("/dev/ttyUSB0")
-        self._entry_serial_dev.set_hexpand(True)
-        self._row_adv_serial_dev = _adv_lbl(t("sd.serial.device"))
-        self._row_adv_serial_dev_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self._row_adv_serial_dev_box.pack_start(_adv_lbl(t("sd.serial.device")), False, False, 0)
-        self._row_adv_serial_dev_box.pack_start(self._entry_serial_dev, True, True, 0)
+        self._row_serial_dev = _add_row(t("sd.serial.device"), self._entry_serial_dev)
 
         self._combo_serial_baud = Gtk.ComboBoxText()
         for b in ["9600", "19200", "38400", "57600", "115200", "230400", "460800", "921600"]:
             self._combo_serial_baud.append_text(b)
         self._combo_serial_baud.set_active(4)
-        self._row_adv_serial_baud = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self._row_adv_serial_baud.pack_start(_adv_lbl(t("sd.serial.baud")), False, False, 0)
-        self._row_adv_serial_baud.pack_start(self._combo_serial_baud, True, True, 0)
+        self._row_serial_baud = _add_row(t("sd.serial.baud"), self._combo_serial_baud)
 
         # Exec
         self._entry_exec_cmd = Gtk.Entry()
-        self._entry_exec_cmd.set_hexpand(True)
-        self._entry_exec_cmd.set_placeholder_text("es. htop")
-        self._row_adv_exec_cmd = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self._row_adv_exec_cmd.pack_start(_adv_lbl(t("sd.exec.cmd")), False, False, 0)
-        self._row_adv_exec_cmd.pack_start(self._entry_exec_cmd, True, True, 0)
+        self._entry_exec_cmd.set_placeholder_text("htop")
+        self._row_exec_cmd = _add_row(t("sd.exec.cmd"), self._entry_exec_cmd)
 
-        exp.add(adv_grid)
+        self._exp = exp
+        exp.add(adv)
         area.pack_start(exp, False, False, 0)
+        _nascondibile(exp)
 
         self._lbl_err = Gtk.Label(label="")
         self._lbl_err.set_xalign(0.0)
@@ -177,13 +145,12 @@ class QuickConnectDialog(Gtk.Dialog):
         btn_conn.get_style_context().add_class("suggested-action")
         self.add_button(t("dialog.cancel"), Gtk.ResponseType.CANCEL)
 
-        # Salviamo riferimenti per visibilità
-        self._adv_pkey     = self._row_adv_pkey
-        self._adv_rdp_fs   = self._row_adv_rdp_fs
-        self._adv_vnc_int  = self._row_adv_vnc_int
-        self._adv_serial_dev = self._row_adv_serial_dev_box
-        self._adv_serial_baud = self._row_adv_serial_baud
-        self._adv_exec_cmd   = self._row_adv_exec_cmd
+        # Invio in un campo = Connetti
+        self.set_default_response(Gtk.ResponseType.OK)
+        for e in (self._entry_host, self._entry_port, self._entry_user,
+                  self._entry_pass, self._entry_ssh_pkey, self._entry_serial_dev,
+                  self._entry_exec_cmd):
+            e.set_activates_default(True)
 
         self._combo_proto.connect("changed", self._on_proto_changed)
         self._on_proto_changed(self._combo_proto)
@@ -197,44 +164,57 @@ class QuickConnectDialog(Gtk.Dialog):
         is_rdp = proto == "rdp"
         is_vnc = proto == "vnc"
 
-        for w in (self._entry_host, self._entry_user, self._entry_pass):
-            w.set_sensitive(is_net)
-        self._row_host.set_visible(is_net)
-        self._row_port.set_visible(not is_exec)
-        self._row_user.set_visible(is_net)
-        self._row_pass.set_visible(is_net)
+        def _mostra(widgets, visibile):
+            for w in widgets:
+                w.set_visible(visibile)
+
+        for riga in (self._row_host, self._row_port, self._row_user, self._row_pass):
+            _mostra(riga, is_net)
+        for riga in (self._row_serial_dev, self._row_serial_baud):
+            _mostra(riga, is_serial)
+        _mostra(self._row_exec_cmd, is_exec)
 
         self._adv_pkey.set_visible(is_ssh)
         self._adv_rdp_fs.set_visible(is_rdp)
         self._adv_vnc_int.set_visible(is_vnc)
-        self._adv_serial_dev.set_visible(is_serial)
-        self._adv_serial_baud.set_visible(is_serial)
-        self._adv_exec_cmd.set_visible(is_exec)
+        self._exp.set_visible(is_ssh or is_rdp or is_vnc)
 
         if combo.get_active() >= 0:
             default = protocols.DEFAULT_PORT.get(proto, "")
             self._entry_port.set_text(default)
+        self.resize(460, 1)      # si adatta alle righe rimaste
+
+    def _errore(self, proto: str) -> str:
+        """Messaggio per il primo dato mancante o non valido, "" se va bene."""
+        if proto == "serial":
+            return "" if self._entry_serial_dev.get_text().strip() else t("quickconn.no_field", field=t("sd.serial.device"))
+        if proto == "exec":
+            return "" if self._entry_exec_cmd.get_text().strip() else t("quickconn.no_field", field=t("sd.exec.cmd"))
+        if not self._entry_host.get_text().strip():
+            self._entry_host.grab_focus()
+            return t("quickconn.no_host")
+        porta = self._entry_port.get_text().strip()
+        if porta and not (porta.isdecimal() and 1 <= int(porta) <= 65535):
+            self._entry_port.grab_focus()
+            return t("sd.val.port_range")
+        return ""
 
     def run_and_get(self):
         self.show_all()
-        response = self.run()
-
-        if response != Gtk.ResponseType.OK:
-            self.destroy()
-            return None
-
-        proto_idx = self._combo_proto.get_active()
-        proto = protocols.PROTOCOLS[proto_idx] if proto_idx >= 0 else "ssh"
-        proto_lbl = protocols.PROTO_LABEL.get(proto, proto)
-
-        host = self._entry_host.get_text().strip()
-
-        if proto not in ("serial", "exec") and not host:
+        while True:
+            if self.run() != Gtk.ResponseType.OK:
+                self.destroy()
+                return None
+            proto = protocols.PROTOCOLS[max(0, self._combo_proto.get_active())]
+            errore = self._errore(proto)
+            if not errore:
+                break
+            # Il dialogo resta aperto: quanto già scritto non va perso.
             self._lbl_err.set_markup(
-                f"<span foreground='red'>{t('quickconn.no_host')}</span>"
-            )
-            self.destroy()
-            return None
+                f"<span foreground='red'>{GLib.markup_escape_text(errore)}</span>")
+
+        proto_lbl = protocols.PROTO_LABEL.get(proto, proto)
+        host = self._entry_host.get_text().strip()
 
         dati = {
             "protocol": proto,

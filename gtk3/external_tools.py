@@ -74,7 +74,7 @@ def build_argv(tool: dict, profile: dict) -> list[str]:
     if not command:
         raise ExternalToolError("Comando strumento mancante")
     values = _values(profile, tool)
-    command = _expand(command, values)
+    command = os.path.expanduser(_expand(command, values))
 
     raw_arguments = tool.get("arguments", tool.get("args", []))
     if isinstance(raw_arguments, str):

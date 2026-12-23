@@ -52,11 +52,35 @@ def pop_died_tunnels() -> list:
 
 
 def _proc_vivo(pid: int) -> bool:
+    """True se il processo esiste, e' nostro e non e' uno zombie."""
     try:
         os.kill(pid, 0)
-        return True
-    except (ProcessLookupError, PermissionError):
+        with open(f"/proc/{pid}/stat") as f:
+            # Il nome (campo 2) puo' contenere spazi e parentesi.
+            return f.read().rpartition(")")[2].split()[0] != "Z"
+    except (OSError, IndexError, TypeError, OverflowError):
         return False
+
+
+def _porta(value) -> int | None:
+    """Porta TCP valida come intero, oppure None."""
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return None
+    return port if 0 < port < 65536 else None
+
+
+def _termina(proc) -> None:
+    """SIGTERM al solo gruppo del tunnel, avviato con start_new_session."""
+    try:
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            os.kill(proc.pid, signal.SIGTERM)
+    except OSError as e:
+        _get_log(__name__).debug("Terminazione tunnel PID %s fallita: %s", proc.pid, e)
+    _reap_process(proc)
 
 
 def _reap_process(proc) -> None:
@@ -102,6 +126,10 @@ def _porta_in_ascolto(port: int) -> int | None:
 
 def get_active_tunnels() -> list:
     """Restituisce lista di dict (con chiave _idx) per i tunnel attivi."""
+    if not _active_procs:
+        # Chiamata ogni pochi secondi dalla toolbar: senza tunnel attivi non
+        # serve rileggere e decifrare la configurazione.
+        return []
     tunnels = config_manager.load_tunnels()
     result = []
     dead = []
@@ -126,10 +154,7 @@ def stop_tunnel(idx: int):
     with _procs_lock:
         proc = _active_procs.pop(idx, None)
     if proc is not None:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except Exception as e:
-            _get_log(__name__).debug("Lettura /proc/*/fd fallita: %s", e)
+        _termina(proc)
         # Azzera il PID salvato nella config
         tunnels = config_manager.load_tunnels()
         if idx < len(tunnels):
@@ -170,9 +195,12 @@ def _porta_listening(port: int) -> bool:
     return False
 
 
-def _e_nostro_tunnel(pid: int, lport: int) -> bool:
-    """True se il PID e' un ssh che inoltra la porta locale indicata
-    (evita di adottare un processo estraneo che ha riusato il PID)."""
+def _e_nostro_tunnel(pid, tun: dict) -> bool:
+    """True se il PID e' un ssh vivo con lo stesso inoltro e la stessa
+    destinazione del tunnel (evita di adottare, e poi terminare, un processo
+    estraneo che ha riusato il PID o occupa la stessa porta)."""
+    if not pid or not _proc_vivo(pid):
+        return False
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             argv = f.read().decode(errors="replace").split("\0")
@@ -180,10 +208,11 @@ def _e_nostro_tunnel(pid: int, lport: int) -> bool:
         return False
     if not argv or not os.path.basename(argv[0]).startswith("ssh"):
         return False
-    for i, a in enumerate(argv[:-1]):
-        if a in ("-D", "-L") and argv[i + 1].split(":")[0] == str(lport):
-            return True
-    return False
+    atteso = TunnelManagerDialog._build_cmd(tun)
+    pos = next((i for i, a in enumerate(atteso) if a in ("-D", "-L", "-R")), None)
+    if pos is None or atteso[-1] not in argv:
+        return False
+    return any(argv[i:i + 2] == atteso[pos:pos + 2] for i in range(len(argv) - 1))
 
 
 def _ultimo_errore(path: str) -> str:
@@ -194,6 +223,18 @@ def _ultimo_errore(path: str) -> str:
         return righe[-1] if righe else ""
     except OSError:
         return ""
+
+
+def _errore_porte(tun: dict) -> str:
+    """Messaggio se una porta usata dal tunnel non e' valida, altrimenti ''."""
+    campi = [("local_port", "1080"), ("ssh_port", "22")]
+    if "SOCKS" not in tun.get("tipo", ""):
+        campi.append(("remote_port", ""))
+    for campo, default in campi:
+        valore = tun.get(campo, default)
+        if _porta(valore) is None:
+            return t("tunnel.bad_port").format(port=valore)
+    return ""
 
 
 def start_tunnel(idx: int, wait: float = 0) -> tuple[bool, str]:
@@ -209,13 +250,18 @@ def start_tunnel(idx: int, wait: float = 0) -> tuple[bool, str]:
         return True, ""
     tun = tunnels[idx]
     tipo = tun.get("tipo", "")
-    if ("SOCKS" in tipo or "Locale" in tipo) and tun.get("local_port"):
-        lport = int(tun["local_port"])
+    if str(tun.get("password", "")).startswith("ENC:"):
+        return False, t("tunnel.locked")
+    errore = _errore_porte(tun)
+    if errore:
+        return False, errore
+    if "SOCKS" in tipo or "Locale" in tipo:
+        lport = _porta(tun.get("local_port", "1080"))
         if _porta_listening(lport):
             # Il tunnel potrebbe essere ancora quello avviato da noi (es. PCM
             # riavviato): riconoscilo dal PID salvato e riusalo.
             pid_conf = tun.get("pid")
-            if pid_conf and _proc_vivo(pid_conf) and _e_nostro_tunnel(pid_conf, lport):
+            if _e_nostro_tunnel(pid_conf, tun):
                 with _procs_lock:
                     _active_procs[idx] = _PidProxy(pid_conf)
                 return True, ""
@@ -301,9 +347,9 @@ def _unlink_quiet(path: str):
 
 
 def reattach_tunnels():
-    """Rileva tunnel lasciati attivi usando due strategie complementari:
-    1. Controlla se la porta locale è ancora in ascolto via /proc/net/tcp (più affidabile).
-    2. Fallback: verifica il PID salvato nella config.
+    """Rileva i tunnel lasciati attivi da una precedente esecuzione: prima dal
+    PID salvato, poi dal processo che tiene la porta locale. In entrambi i casi
+    la riga di comando deve corrispondere al tunnel.
     Da chiamare all'avvio dell'app."""
     tunnels = config_manager.load_tunnels()
     changed = False
@@ -311,31 +357,23 @@ def reattach_tunnels():
         with _procs_lock:
             if i in _active_procs:
                 continue
-        lport = tun.get("local_port")
         pid_conf = tun.get("pid")
+        pid = pid_conf if _e_nostro_tunnel(pid_conf, tun) else None
 
-        # Strategia 1 — porta di rete ancora in ascolto?
-        if lport:
-            pid_net = _porta_in_ascolto(int(lport))
-            if pid_net is not None:
-                # La porta è occupata: tunnel attivo (pid_net può essere None se
-                # non riusciamo a risolvere l'inode→PID, ma la porta c'è)
-                effective_pid = pid_net or pid_conf
-                if effective_pid:
-                    with _procs_lock:
-                        _active_procs[i] = _PidProxy(effective_pid)
-                    if tunnels[i].get("pid") != effective_pid:
-                        tunnels[i]["pid"] = effective_pid
-                        changed = True
-                continue  # trovato via rete, non serve il fallback
+        # PID assente o riusato: cerca chi tiene la porta locale, ma adottalo
+        # solo se e' davvero questo tunnel (per -R la porta locale e' quella
+        # del servizio esposto, non di ssh).
+        if pid is None and "Remoto" not in tun.get("tipo", ""):
+            lport = _porta(tun.get("local_port"))
+            if lport and _porta_listening(lport):
+                pid_net = _porta_in_ascolto(lport)
+                pid = pid_net if _e_nostro_tunnel(pid_net, tun) else None
 
-        # Strategia 2 — fallback: PID salvato nella config
-        if pid_conf and _proc_vivo(pid_conf):
+        if pid:
             with _procs_lock:
-                _active_procs[i] = _PidProxy(pid_conf)
-        elif pid_conf:
-            # PID non più valido: azzera nella config
-            tunnels[i]["pid"] = None
+                _active_procs[i] = _PidProxy(pid)
+        if pid != pid_conf:
+            tunnels[i]["pid"] = pid
             changed = True
 
     if changed:
@@ -356,12 +394,14 @@ class _PidProxy:
 
     def poll(self):
         """Controlla se il processo è ancora vivo (compatibile con Popen.poll)."""
-        try:
-            os.kill(self.pid, 0)
-            return None  # ancora in vita
-        except (ProcessLookupError, OSError):
-            self.returncode = -1
-            return -1
+        if _proc_vivo(self.pid):
+            return None
+        self.returncode = -1
+        return -1
+
+    def wait(self, timeout=None):
+        """Non e' figlio nostro: lo raccoglie init, qui non c'e' nulla da fare."""
+        return self.poll()
 
 
 # ---------------------------------------------------------------------------
@@ -588,11 +628,7 @@ class TunnelManagerDialog(Gtk.Dialog):
 
     def _processo_vivo(self, pid: int) -> bool:
         """Controlla se un PID è ancora in esecuzione senza ucciderlo."""
-        try:
-            os.kill(pid, 0)
-            return True
-        except (ProcessLookupError, PermissionError):
-            return False
+        return _proc_vivo(pid)
 
     def _ricarica_e_riaggancia(self):
         """
@@ -605,7 +641,7 @@ class TunnelManagerDialog(Gtk.Dialog):
                 # già tracciato dal dict condiviso (sopravvissuto alla chiusura del dialogo)
                 continue
             pid = tun.get("pid")
-            if pid and self._processo_vivo(pid):
+            if _e_nostro_tunnel(pid, tun):
                 # Crea un oggetto proxy per tracciare il PID
                 proxy = _PidProxy(pid)
                 self._procs[i] = proxy
@@ -648,10 +684,9 @@ class TunnelManagerDialog(Gtk.Dialog):
         if idx is None: return
         dlg = TunnelEditDialog(parent=self, dati=self._tunnels[idx])
         if dlg.run() == Gtk.ResponseType.OK:
-            nuovo = dlg.get_data()
-            for k in ("last_used", "pid"):
-                if k in self._tunnels[idx]:
-                    nuovo.setdefault(k, self._tunnels[idx][k])
+            # Conserva le chiavi non modificabili qui (pid, last_used, ...)
+            nuovo = {**self._tunnels[idx], **dlg.get_data(),
+                     "pid": self._tunnels[idx].get("pid")}
             self._tunnels[idx] = nuovo
             config_manager.save_tunnels(self._tunnels)
             self._ricarica()
@@ -681,8 +716,27 @@ class TunnelManagerDialog(Gtk.Dialog):
     def _on_elimina(self):
         idx = self._selected_idx()
         if idx is None: return
+        dlg = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.YES_NO,
+            text=t("tunnel.delete_confirm").format(name=self._tunnels[idx].get("nome", "?")))
+        risposta = dlg.run()
+        dlg.destroy()
+        if risposta != Gtk.ResponseType.YES:
+            return
+        self._elimina_idx(idx)
+
+    def _elimina_idx(self, idx: int):
         self._on_ferma_idx(idx)
         self._tunnels.pop(idx)
+        # Processi e watch sono indicizzati per posizione: scala i successivi,
+        # altrimenti "Ferma" agirebbe sul tunnel sbagliato.
+        with _procs_lock:
+            for mappa in (self._procs, self._proc_sources):
+                spostati = {(k - 1 if k > idx else k): v for k, v in mappa.items()}
+                mappa.clear()
+                mappa.update(spostati)
         config_manager.save_tunnels(self._tunnels)
         self._ricarica()
 
@@ -702,11 +756,17 @@ class TunnelManagerDialog(Gtk.Dialog):
         if idx in self._procs and self._processo_vivo(self._procs[idx].pid):
             return
 
-        t = self._tunnels[idx]
-        cmd = self._build_cmd(t)
-        pwd = t.get("password", "")
+        tun = self._tunnels[idx]
+        errore = _errore_porte(tun)
+        if str(tun.get("password", "")).startswith("ENC:"):
+            errore = t("tunnel.locked")
+        if errore:
+            self._scrivi_log(f"\n[{tun.get('nome', 'Tunnel')}] {errore}\n")
+            return
+        cmd = self._build_cmd(tun)
+        pwd = tun.get("password", "")
 
-        self._scrivi_log(f"\n[{t.get('nome', 'Tunnel')}] Esecuzione: {' '.join(cmd)}\n")
+        self._scrivi_log(f"\n[{tun.get('nome', 'Tunnel')}] Esecuzione: {' '.join(cmd)}\n")
 
         env = os.environ.copy()
         _askpass_path = None
@@ -779,12 +839,8 @@ class TunnelManagerDialog(Gtk.Dialog):
         with _procs_lock:
             proc = self._procs.pop(idx, None)
         if proc is not None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                self._scrivi_log(f"Tunnel (PID {proc.pid}) terminato.\n")
-            except Exception as e:
-                _get_log(__name__).debug("Terminazione tunnel PID %s fallita: %s", proc.pid, e)
-            _reap_process(proc)
+            _termina(proc)
+            self._scrivi_log(f"Tunnel (PID {proc.pid}) terminato.\n")
             if idx < len(self._tunnels):
                 self._tunnels[idx]["pid"] = None
                 config_manager.save_tunnels(self._tunnels)
@@ -836,7 +892,7 @@ class TunnelManagerDialog(Gtk.Dialog):
             vivo = idx in self._procs and self._processo_vivo(self._procs[idx].pid)
             if not vivo and idx in self._procs:
                 # processo morto inaspettatamente: pulizia
-                self._procs.pop(idx)
+                self._procs.pop(idx, None)
                 _mark_died(idx)
             self._store.set_value(it, 6, t("tunnel.status_active") if vivo else t("tunnel.status_idle"))
             it = self._store.iter_next(it)

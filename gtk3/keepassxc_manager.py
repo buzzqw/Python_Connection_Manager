@@ -309,7 +309,11 @@ class KeePassXCClient:
             raise ConnectionError(str(e))
 
         if resp.get("error"):
-            return []
+            # 15 = nessuna voce trovata; gli altri (database chiuso, accesso
+            # negato) vanno mostrati, non scambiati per una ricerca vuota.
+            if str(resp.get("errorCode", "")) in ("", "15"):
+                return []
+            raise ConnectionError(str(resp["error"]))
         return [
             {
                 "title":    e.get("name", ""),
@@ -353,6 +357,9 @@ class KeePassXCDialog(Gtk.Dialog):
         self._results: list[dict] = []
         self._last_query: str = query
         self._client  = KeePassXCClient()
+        self._in_corso = False
+        self._chiuso = False
+        self.connect("destroy", lambda *_: setattr(self, "_chiuso", True))
         self._init_ui(query)
 
     def _init_ui(self, query: str):
@@ -366,7 +373,7 @@ class KeePassXCDialog(Gtk.Dialog):
         self._entry_search.set_placeholder_text(t("keepass.search_ph"))
         self._entry_search.set_text(query)
         self._entry_search.set_hexpand(True)
-        btn_search = Gtk.Button(label=t("keepass.search_btn"))
+        btn_search = self._btn_search = Gtk.Button(label=t("keepass.search_btn"))
         btn_search.get_style_context().add_class("suggested-action")
         btn_search.connect("clicked", lambda _: self._do_search())
         self._entry_search.connect("activate", lambda _: self._do_search())
@@ -412,23 +419,42 @@ class KeePassXCDialog(Gtk.Dialog):
         query = self._entry_search.get_text().strip()
         if not query:
             return False
+        if self._in_corso or self._chiuso:
+            # Una sola conversazione alla volta con il proxy: due ricerche
+            # insieme si ruberebbero le risposte.
+            return False
+        self._in_corso = True
         self._store.clear()
+        self._results = []
         self._last_query = query
+        self._btn_search.set_sensitive(False)
         self._lbl_status.set_text(t("ping.testing"))
 
+        def _stato(colore, msg):
+            if not self._chiuso:
+                self._lbl_status.set_markup(
+                    f"<span foreground='{colore}'>{GLib.markup_escape_text(msg)}</span>")
+            return False
+
+        def _fine(results, errore):
+            self._in_corso = False
+            if self._chiuso:
+                return False
+            self._btn_search.set_sensitive(True)
+            if errore is not None:
+                _stato("red", errore)
+            else:
+                self._apply_results(results)
+            return False
+
         def _run():
-            def _on_associate():
-                GLib.idle_add(lambda: self._lbl_status.set_markup(
-                    f"<span foreground='orange'>{t('keepass.approve_assoc')}</span>"
-                ))
             try:
-                results = self._client.get_logins(query, on_associate=_on_associate)
-                GLib.idle_add(self._apply_results, results)
-            except Exception as e:
-                msg = str(e)
-                GLib.idle_add(lambda: self._lbl_status.set_markup(
-                    f"<span foreground='red'>{msg}</span>"
-                ))
+                results = self._client.get_logins(
+                    query, on_associate=lambda: GLib.idle_add(
+                        _stato, "orange", t("keepass.approve_assoc")))
+                GLib.idle_add(_fine, results, None)
+            except Exception as e:  # noqa: BLE001
+                GLib.idle_add(_fine, [], str(e))
 
         threading.Thread(target=_run, daemon=True).start()
         return False
@@ -440,7 +466,7 @@ class KeePassXCDialog(Gtk.Dialog):
             query = getattr(self, "_last_query", "")
             bare = query.split("://")[-1].split("/")[0]  # estrae solo l'host
             msg = t("keepass.no_results", url=bare)
-            self._lbl_status.set_markup(f"<span foreground='orange'>{msg}</span>")
+            self._lbl_status.set_markup(f"<span foreground='orange'>{GLib.markup_escape_text(msg)}</span>")
             return
         for r in results:
             self._store.append([r["title"], r["username"], r["url"], r["uuid"]])
@@ -549,7 +575,7 @@ class KeePassXCSettingsDialog(Gtk.Dialog):
                 except Exception as e:
                     msg = str(e)
                     GLib.idle_add(lambda: lbl_status.set_markup(
-                        f"<span foreground='orange'>⚠ {t('keepass.error', e=msg)}</span>"
+                        f"<span foreground='orange'>⚠ {GLib.markup_escape_text(t('keepass.error', e=msg))}</span>"
                     ))
                 finally:
                     if client is not None:

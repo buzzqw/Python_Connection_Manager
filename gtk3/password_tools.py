@@ -23,27 +23,28 @@ def generate_password(length: int = 20, upper: bool = True, lower: bool = True,
     Returns:
         Random password string
     """
-    chars = ""
-    if upper:
-        chars += string.ascii_uppercase
-    if lower:
-        chars += string.ascii_lowercase
-    if digits:
-        chars += string.digits
-    if symbols:
-        chars += "!@#$%^&*()-_=+[]{}|;:,.<>?"
+    classi = [c for attiva, c in (
+        (upper, string.ascii_uppercase),
+        (lower, string.ascii_lowercase),
+        (digits, string.digits),
+        (symbols, "!@#$%^&*()-_=+[]{}|;:,.<>?"),
+    ) if attiva] or [string.ascii_letters + string.digits]
+    chars = "".join(classi)
 
-    if not chars:
-        chars = string.ascii_letters + string.digits
-
-    return "".join(secrets.choice(chars) for _ in range(length))
+    # Molti sistemi rifiutano password prive di una delle classi richieste:
+    # si ripete l'estrazione, così la distribuzione resta uniforme.
+    while True:
+        pwd = "".join(secrets.choice(chars) for _ in range(length))
+        if length < len(classi) or all(any(c in classe for c in pwd) for classe in classi):
+            return pwd
 
 
 def generate_passphrase(num_words: int = 4, separator: str = "-",
                         capitalize: bool = True, include_number: bool = True) -> str:
     """Generate a memorable passphrase from a word list.
 
-    Uses the EFF large wordlist for Diceware-style passphrases.
+    The list has about 300 words (roughly 8 bits each): use 6 words or more
+    for anything that matters.
     """
     eff_words = [
         "abacus", "abrupt", "absorb", "absurd", "academy", "achieve", "acquire",

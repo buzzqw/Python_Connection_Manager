@@ -49,9 +49,11 @@ import xml.etree.ElementTree as ET
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote
 
 import config_manager
 from pcm_logging import get_logger as _get_log
+from translations import t
 
 # ---------------------------------------------------------------------------
 # Mappe ConnectionType
@@ -71,7 +73,7 @@ _RDM_XML_PROTO: dict[str, str] = {
     "VNC":                   "vnc",
     "Telnet":                "telnet",
     "Serial":                "serial",
-    "SSHTunnel":             "ssh_tunnel",
+    "SSHTunnel":             "ssh",
     # tipi da ignorare
     "Group":                 "__group__",
     "Credential":            "__skip__",
@@ -86,7 +88,7 @@ _RDM_JSON_PROTO: dict[int, str] = {
     30: "ftp",
     31: "ftp",        # FTPS
     61: "telnet",
-    76: "ssh_tunnel",
+    76: "ssh",        # SSHTunnel
     77: "ssh",        # SSHShell
     78: "sftp",
 }
@@ -94,7 +96,6 @@ _RDM_JSON_PROTO: dict[int, str] = {
 _PORTE_DEFAULT: dict[str, str] = {
     "ssh": "22", "rdp": "3389", "vnc": "5900",
     "sftp": "22", "telnet": "23", "ftp": "21",
-    "ssh_tunnel": "22",
 }
 
 _REMMINA_PROTO: dict[str, str] = {
@@ -176,8 +177,8 @@ def _parse_remmina_file(path: Path) -> Optional[dict]:
                    "x11": False, "keepalive": False,
                    "sftp_browser": proto == "sftp"})
     elif proto == "vnc":
-        pr.update({"vnc_client": "vncviewer", "vnc_color": "Truecolor (32 bpp)",
-                   "vnc_quality": "Buona"})
+        pr.update({"vnc_client": "vncviewer", "vnc_color": 0,
+                   "vnc_quality": 1})
     return pr
 
 
@@ -244,7 +245,7 @@ def _rdm_xml_connection(conn: ET.Element) -> Optional[dict]:
         if rdp is not None:
             user = _xt(rdp, "UserName") or ""
 
-    elif proto in ("ssh", "sftp", "ssh_tunnel"):
+    elif proto in ("ssh", "sftp"):
         term  = conn.find("Terminal")
         if term is not None:
             host  = _xt(term, "Host") or ""
@@ -287,7 +288,7 @@ def _rdm_xml_connection(conn: ET.Element) -> Optional[dict]:
         "user":      user.strip(),
         "password":  "",
         "notes":     note.strip(),
-        "group":     gruppo.strip(),
+        "group":     gruppo.strip().replace("\\", "/"),
         "_sorgente": "rdm",
     }
     _rdm_extra(pr, proto, tipo_raw.upper())
@@ -304,7 +305,7 @@ def _parse_rdm_json(path: Path) -> dict:
 
     entries: list
     if isinstance(data, dict):
-        entries = data.get("Connections", [])
+        entries = data.get("Connections") or []
     elif isinstance(data, list):
         entries = data
     else:
@@ -320,16 +321,28 @@ def _parse_rdm_json(path: Path) -> dict:
     return profili
 
 
+def _testo(valore) -> str:
+    """Testo pulito; RDM scrive null per i campi vuoti."""
+    return "" if valore is None else str(valore).strip()
+
+
+def _sezione(entry: dict, chiave: str) -> dict:
+    valore = entry.get(chiave)
+    return valore if isinstance(valore, dict) else {}
+
+
 def _rdm_json_entry(entry: dict) -> Optional[dict]:
+    if not isinstance(entry, dict):
+        return None
     tipo_int = entry.get("ConnectionType", -1)
     proto    = _RDM_JSON_PROTO.get(tipo_int, None)
 
     if proto in ("__group__", "__skip__") or proto is None:
         return None
 
-    nome   = entry.get("Name", "").strip()
-    gruppo = entry.get("Group", "").strip()
-    note   = entry.get("Description", "").strip()
+    nome   = _testo(entry.get("Name"))
+    gruppo = _testo(entry.get("Group")).replace("\\", "/")
+    note   = _testo(entry.get("Description"))
 
     # ── Estrazione host/porta/utente ────────────────────────────────
     host  = ""
@@ -337,32 +350,31 @@ def _rdm_json_entry(entry: dict) -> Optional[dict]:
     user  = ""
 
     if proto == "rdp":
-        host  = entry.get("Url", "").strip()
-        porta = str(entry.get("Port", _PORTE_DEFAULT["rdp"]))
-        rdp   = entry.get("RDP", {})
-        user  = rdp.get("UserName", rdp.get("Username", "")).strip()
+        host  = _testo(entry.get("Url"))
+        porta = _testo(entry.get("Port"))
+        rdp   = _sezione(entry, "RDP")
+        user  = _testo(rdp.get("UserName")) or _testo(rdp.get("Username"))
 
-    elif proto in ("ssh", "sftp", "ssh_tunnel"):
-        term  = entry.get("Terminal", {})
-        host  = term.get("Host", entry.get("Url", "")).strip()
-        porta = str(term.get("HostPort", term.get("Port",
-                    _PORTE_DEFAULT.get(proto, "22"))))
-        user  = term.get("Username", term.get("UserName", "")).strip()
+    elif proto in ("ssh", "sftp"):
+        term  = _sezione(entry, "Terminal")
+        host  = _testo(term.get("Host")) or _testo(entry.get("Url"))
+        porta = _testo(term.get("HostPort")) or _testo(term.get("Port"))
+        user  = _testo(term.get("Username")) or _testo(term.get("UserName"))
 
     elif proto == "vnc":
-        vnc   = entry.get("VNC", {})
-        host  = vnc.get("Host", entry.get("Url", "")).strip()
-        porta = str(vnc.get("Port", _PORTE_DEFAULT["vnc"]))
+        vnc   = _sezione(entry, "VNC")
+        host  = _testo(vnc.get("Host")) or _testo(entry.get("Url"))
+        porta = _testo(vnc.get("Port"))
 
     elif proto == "telnet":
-        term  = entry.get("Terminal", {})
-        host  = term.get("Host", entry.get("Url", "")).strip()
-        porta = str(term.get("HostPort", _PORTE_DEFAULT["telnet"]))
-        user  = term.get("Username", "").strip()
+        term  = _sezione(entry, "Terminal")
+        host  = _testo(term.get("Host")) or _testo(entry.get("Url"))
+        porta = _testo(term.get("HostPort"))
+        user  = _testo(term.get("Username"))
 
     elif proto == "ftp":
-        host  = entry.get("Url", "").strip()
-        porta = str(entry.get("Port", _PORTE_DEFAULT["ftp"]))
+        host  = _testo(entry.get("Url"))
+        porta = _testo(entry.get("Port"))
 
     if not host and not nome:
         return None
@@ -401,8 +413,8 @@ def _rdm_extra(pr: dict, proto: str, tipo_upper: str):
         pr.update({"private_key": "", "compression": False, "x11": False,
                    "keepalive": False, "sftp_browser": proto == "sftp"})
     elif proto == "vnc":
-        pr.update({"vnc_client": "vncviewer", "vnc_color": "Truecolor (32 bpp)",
-                   "vnc_quality": "Buona"})
+        pr.update({"vnc_client": "vncviewer", "vnc_color": 0,
+                   "vnc_quality": 1})
     elif proto == "ftp":
         pr.update({"ftp_tls": "FTPS" in tipo_upper, "ftp_passive": True})
 
@@ -418,10 +430,11 @@ _MREMOTENG_PROTO: dict[str, str] = {
     "RDP":     "rdp",
     "VNC":     "vnc",
     "TELNET":  "telnet",
-    "RAW":     "serial",
+    "RAW":     "telnet",   # TCP grezzo, non una porta seriale
     "SERIAL":  "serial",
     "SFTP":    "sftp",
     "FTP":     "ftp",
+    "FTPS":    "ftp",
 }
 
 
@@ -516,20 +529,18 @@ def _mremoteng_node_to_profile(node: ET.Element, current_group: str) -> Optional
     elif proto == "vnc":
         pr.update({
             "vnc_client": "vncviewer",
-            "vnc_color": "Truecolor (32 bpp)",
-            "vnc_quality": "Buona",
+            "vnc_color": 0,
+            "vnc_quality": 1,
         })
     elif proto == "ftp":
         pr.update({
             "protocol": "file_transfer",
-            "ft_protocol": "FTP",
+            "ft_protocol": "FTPS" if proto_raw == "FTPS" else "FTP",
+            "ftp_tls": proto_raw == "FTPS",
             "ftp_passive": True,
         })
     elif proto == "serial":
-        pr.update({
-            "host": host or "/dev/ttyS0",
-            "port": str(porta) if porta != "22" else "9600",
-        })
+        _seriale(pr, host, "" if porta == "22" else porta)
 
     return pr
 
@@ -541,6 +552,12 @@ def _mremoteng_node_to_profile(node: ET.Element, current_group: str) -> Optional
 def _xt(node: ET.Element, tag: str) -> Optional[str]:
     el = node.find(tag)
     return el.text.strip() if el is not None and el.text else None
+
+
+def _seriale(pr: dict, dispositivo: str, baud: str):
+    """Riporta una sessione seriale nei campi che PCM usa davvero."""
+    pr.update({"host": "", "port": "", "device": dispositivo or "/dev/ttyS0",
+               "baud": baud or "9600"})
 
 
 def _univoco(nome: str, profili: dict) -> str:
@@ -590,8 +607,14 @@ def unisci_in_pcm(nuovi: dict, sostituzione: bool = False) -> tuple[int, int]:
         else:
             esistenti[nome] = dati
         aggiunti += 1
-    config_manager.save_profiles(esistenti)
+    _salva(esistenti)
     return aggiunti, ignorati
+
+
+def _salva(profili: dict):
+    """Un salvataggio rifiutato (es. PCM bloccato) non va annunciato come riuscito."""
+    if not config_manager.save_profiles(profili):
+        raise OSError(t("settings.save_failed"))
 
 
 # ===========================================================================
@@ -621,15 +644,16 @@ def importa_putty(percorso: Optional[str] = None) -> dict:
         return {}
 
     profili: dict = {}
-    for filename in os.listdir(sessioni_dir):
+    for filename in sorted(os.listdir(sessioni_dir)):
         filepath = os.path.join(sessioni_dir, filename)
         if not os.path.isfile(filepath):
             continue
-        nome = filename.replace("%20", " ").replace("%2F", "/")
-        if nome.lower() == "default%20settings" or nome.lower() == "default settings":
+        nome = unquote(filename, errors="replace")
+        if nome.lower() == "default settings":
             continue
 
-        cp = configparser.ConfigParser(strict=False)
+        # interpolation=None: i valori PuTTY contengono '%' letterali.
+        cp = configparser.ConfigParser(strict=False, interpolation=None)
         try:
             with open(filepath, "r", encoding="utf-8", errors="replace") as f:
                 content = "[Session]\n" + f.read()
@@ -661,6 +685,9 @@ def importa_putty(percorso: Optional[str] = None) -> dict:
             "group":       "PuTTY",
             "notes":       f"Importato da PuTTY: {filename}",
         }
+        if protocol == "serial":
+            _seriale(profili[nome], sec.get("SerialLine", "").strip(),
+                     sec.get("SerialSpeed", "").strip())
 
     return profili
 
@@ -1191,7 +1218,7 @@ def applica_piano_ssh_config(piano: dict, rimuovi: bool = False) -> dict:
 
     modificato = bool(aggiunti or aggiornati or rimossi or marcati)
     if modificato:
-        config_manager.save_profiles(esistenti)
+        _salva(esistenti)
 
     return {
         "aggiunti": aggiunti,
@@ -1444,15 +1471,15 @@ def _parse_moba_entry(nome_raw: str, value: str, subrep: str) -> Optional[dict]:
     elif proto == "serial":
         device = _f(1, "/dev/ttyS0")
         baud   = _f(2, "9600")
-        return {
+        pr = {
             "__nome__":  nome or device,
             "protocol": "serial",
-            "host":      device,
-            "port":      baud,
             "user":      "",    "password": "",
             "group":     group, "notes":    comment,
             "_sorgente": "mobaxterm",
         }
+        _seriale(pr, device, baud)
+        return pr
 
     return None
 

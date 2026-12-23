@@ -51,7 +51,7 @@ class PortScanDialog(Gtk.Dialog):
         self._first_ip, self._last_ip, self._ports, self._timeout = fields
 
         self._protocol = Gtk.ComboBoxText()
-        self._protocols = [("ssh", "SSH"), ("rdp", "RDP"), ("vnc", "VNC"), ("telnet", "Telnet")]
+        self._protocols = [("auto", t("port_scan.auto")), ("ssh", "SSH"), ("rdp", "RDP"), ("vnc", "VNC"), ("telnet", "Telnet")]
         for _value, label in self._protocols:
             self._protocol.append_text(label)
         self._protocol.set_active(0)
@@ -76,7 +76,7 @@ class PortScanDialog(Gtk.Dialog):
         toggle.connect("toggled", self._toggle_result)
         view.append_column(Gtk.TreeViewColumn(t("port_scan.select"), toggle, active=0))
         view.append_column(Gtk.TreeViewColumn("Host", Gtk.CellRendererText(), text=1))
-        view.append_column(Gtk.TreeViewColumn("Port", Gtk.CellRendererText(), text=2))
+        view.append_column(Gtk.TreeViewColumn(t("sd.port").rstrip(": "), Gtk.CellRendererText(), text=2))
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroll.add(view)
@@ -102,7 +102,8 @@ class PortScanDialog(Gtk.Dialog):
         try:
             ports = port_scanner.parse_ports(self._ports.get_text())
             timeout = float(self._timeout.get_text().strip())
-            port_scanner.parse_hosts(self._first_ip.get_text(), self._last_ip.get_text())
+            primo, ultimo = self._first_ip.get_text(), self._last_ip.get_text()
+            port_scanner.parse_hosts(primo, ultimo)
         except (port_scanner.ScanError, ValueError) as exc:
             self._status.set_text(str(exc))
             return
@@ -118,12 +119,12 @@ class PortScanDialog(Gtk.Dialog):
             count = 0
             try:
                 for result in port_scanner.scan_range(
-                    self._first_ip.get_text(), self._last_ip.get_text(), ports,
+                    primo, ultimo, ports,
                     timeout=timeout, stop_event=self._stop_event,
                 ):
                     count += 1
                     GLib.idle_add(self._append_result, result)
-            except port_scanner.ScanError as exc:
+            except Exception as exc:  # noqa: BLE001 - la UI deve sbloccarsi
                 GLib.idle_add(self._scan_finished, str(exc), count)
                 return
             GLib.idle_add(self._scan_finished, None, count)
@@ -158,12 +159,13 @@ class PortScanDialog(Gtk.Dialog):
             {"host": row[1], "port": int(row[2])}
             for row in self._store if row[0]
         ]
-        self._on_import_callback(results, protocol)
+        if not results or self._on_import_callback(results, protocol) is False:
+            return
         self._store.clear()
         self._status.set_text(t("port_scan.imported", count=len(results)))
 
     def _on_response(self, _dialog, response):
-        if response == Gtk.ResponseType.CLOSE:
+        if response in (Gtk.ResponseType.CLOSE, Gtk.ResponseType.DELETE_EVENT):
             self._closed = True
             self._stop_event.set()
             self.hide()

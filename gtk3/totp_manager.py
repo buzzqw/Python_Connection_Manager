@@ -29,7 +29,7 @@ def generate_totp(secret: str, digits: int = 6, period: int = 30,
         return None
 
     try:
-        cleaned = secret.strip().upper().replace(" ", "")
+        cleaned = _pulisci(secret)
         if not cleaned:
             return None
         key = _decode_base32(cleaned)
@@ -70,13 +70,18 @@ def validate_secret(secret: str) -> bool:
     if not secret:
         return False
     try:
-        cleaned = secret.strip().upper().replace(" ", "")
+        cleaned = _pulisci(secret)
         if not cleaned:
             return False
         _decode_base32(cleaned)
         return len(cleaned) >= 16
     except Exception:
         return False
+
+
+def _pulisci(secret: str) -> str:
+    """Toglie i separatori con cui i siti mostrano il segreto."""
+    return "".join(secret.split()).replace("-", "").rstrip("=").upper()
 
 
 def _decode_base32(text: str) -> bytes:

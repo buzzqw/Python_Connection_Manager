@@ -18,6 +18,8 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from protocols import DEFAULT_PORT
+
 _PROTO_TO_MREMOTENG: dict[str, str] = {
     "ssh": "SSH2",
     "rdp": "RDP",
@@ -137,7 +139,8 @@ def esporta_ssh_config(profili: dict, gruppo: str | None = None) -> tuple[str, i
         if port and port != "22":
             righe.append(f"    Port {port}")
         if pkey:
-            righe.append(f"    IdentityFile {pkey}")
+            righe.append(f'    IdentityFile "{pkey}"' if " " in pkey
+                         else f"    IdentityFile {pkey}")
         if jump_spec:
             righe.append(f"    ProxyJump {jump_spec}")
         if compress:
@@ -196,6 +199,7 @@ def esporta_json(profili: dict, gruppo: str | None = None, include_passwords: bo
         copia = dict(dati)
         # Rimuove chiavi di runtime e metadati interni
         copia.pop("_inherits_from", None)
+        copia.pop("_inherits_values", None)
         copia.pop("_sorgente", None)
         copia.pop("_ssh_alias", None)
         if not include_passwords:
@@ -224,7 +228,10 @@ def esporta_mremoteng(profili: dict, gruppo: str | None = None) -> tuple[str, in
         proto_pcm = dati.get("protocol", "ssh")
         proto_mrng = _protocollo_mremoteng(dati)
         host = (dati.get("host") or "").strip()
-        port = str(dati.get("port") or "22").strip()
+        port = str(dati.get("port") or DEFAULT_PORT.get(proto_pcm) or "22").strip()
+        if proto_pcm == "serial":
+            host = str(dati.get("device") or "").strip()
+            port = str(dati.get("baud") or "9600").strip()
         user = (dati.get("user") or "").strip()
         notes = (dati.get("notes") or "").strip()
         grp = (dati.get("group") or "").strip()
@@ -274,7 +281,9 @@ def esporta_su_file(contenuto: str, percorso: str | Path) -> None:
     atomica (temp file + os.replace) così un errore durante la scrittura non
     lascia il file di destinazione troncato o vuoto. Il permesso finale è 0600.
     """
-    p = Path(percorso)
+    # Un collegamento simbolico (es. ~/.ssh/config gestito tra i dotfile) va
+    # seguito: os.replace() lo sostituirebbe con un file normale.
+    p = Path(os.path.realpath(os.path.expanduser(str(percorso))))
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.pcm-", dir=str(p.parent))
     try:

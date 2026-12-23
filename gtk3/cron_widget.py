@@ -37,8 +37,11 @@ _CRON_RE = re.compile(
     r'(?P<cmd>.+)$'
 )
 
-# Campo cron valido: solo cifre, *, /, -, , e nomi abbreviati mese/giorno (3 lettere)
-_VALID_FIELD = re.compile(r'^[\d*/,\-]+([\d*/,\-]|[A-Za-z]{3})*$')
+# Campo cron valido: elenco di *, numeri o nomi di mese/giorno, con intervallo
+# e passo facoltativi (es. 1-5, */15, mon-fri, jan,jul).
+_NOMI = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|sun|mon|tue|wed|thu|fri|sat"
+_VALORE = rf"(?:\*|(?:\d+|{_NOMI})(?:[-~](?:\d+|{_NOMI}))?)(?:/\d+)?"
+_VALID_FIELD = re.compile(rf"^{_VALORE}(?:,{_VALORE})*$", re.IGNORECASE)
 
 # Shortcut cron: @reboot, @daily, @weekly, @monthly, @yearly, @hourly, @annually
 _SHORTCUT_RE = re.compile(r'^(?P<shortcut>@\w+)\s+(?P<cmd>.+)$')
@@ -66,18 +69,22 @@ def _parse_crontab(text: str) -> list:
     rows = []
     for line in text.splitlines():
         stripped = line.strip()
+        # Righe vuote e separatori "#" non compaiono in elenco ma vanno
+        # conservati: il crontab viene riscritto per intero a ogni modifica.
         if not stripped:
+            rows.append({"commento": line})
             continue
 
         enabled = not stripped.startswith("#")
         check   = stripped.lstrip("#").strip()
 
         if not check:
+            rows.append({"commento": line})
             continue
 
         # Variabili ambiente (solo su righe non commentate)
         if enabled and _ENV_RE.match(check):
-            rows.append({"commento": stripped})
+            rows.append({"commento": line})
             continue
 
         # Shortcut @reboot, @daily, ecc.
@@ -113,7 +120,7 @@ def _parse_crontab(text: str) -> list:
                 continue
 
         # Tutto il resto: riga di commento/testo libero
-        rows.append({"commento": stripped})
+        rows.append({"commento": line})
 
     return rows
 
@@ -252,7 +259,7 @@ class _CronEntryDialog(Gtk.Dialog):
                 self._e_dow.get_text().strip() or "*",
             )
         prefix = t("cron.schedule_lbl")
-        self._lbl_spiegazione.set_markup(f"🕒 <b>{prefix}:</b> <span foreground='#1a73e8'><b>{txt}</b></span>")
+        self._lbl_spiegazione.set_markup(f"🕒 <b>{prefix}:</b> <span foreground='#1a73e8'><b>{GLib.markup_escape_text(txt)}</b></span>")
 
     def get_entry(self) -> dict:
         if self._is_shortcut:
@@ -295,6 +302,10 @@ class CronWidget(Gtk.Box):
         self._write_lock = threading.Lock()
         self._write_pending = False
         self._write_dirty = False
+        self._chiuso = False
+        # Finché il crontab remoto non è stato letto con successo, _rows non lo
+        # rappresenta: salvarlo cancellerebbe tutte le voci esistenti.
+        self._caricato = False
 
         self._build_ui()
         self.connect("destroy", lambda _: self._chiudi())
@@ -312,7 +323,7 @@ class CronWidget(Gtk.Box):
         host = self._profilo.get("host", "?")
 
         hdr = Gtk.Label()
-        hdr.set_markup(f"<b>Cron: {host}</b>")
+        hdr.set_markup(f"<b>Cron: {GLib.markup_escape_text(str(host))}</b>")
         hdr.set_xalign(0.0)
         hdr.set_margin_start(8); hdr.set_margin_top(6); hdr.set_margin_bottom(4)
         self.pack_start(hdr, False, False, 0)
@@ -340,6 +351,9 @@ class CronWidget(Gtk.Box):
         tb.pack_start(btn_edit, False, False, 0)
         tb.pack_start(btn_del,  False, False, 0)
         tb.pack_end(btn_ref,    False, False, 0)
+        self._btn_modifica = (btn_add, btn_edit, btn_del)
+        for b in self._btn_modifica:
+            b.set_sensitive(False)
         self.pack_start(tb, False, False, 0)
         self.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
 
@@ -397,23 +411,18 @@ class CronWidget(Gtk.Box):
 
     def _connetti(self):
         try:
+            from session_command import load_known_hosts, ssh_connect_kwargs
             host = self._profilo.get("host", "")
-            port = int(self._profilo.get("port", 22))
-            user = self._profilo.get("user", "")
-            pwd  = self._profilo.get("password", "")
-            pkey = self._profilo.get("private_key", "")
 
-            self._ssh = paramiko.SSHClient()
-            self._ssh.load_system_host_keys()
-            self._ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
+            ssh = paramiko.SSHClient()
+            load_known_hosts(ssh)
+            ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
 
-            kw = {"hostname": host, "port": port, "username": user, "timeout": 10}
-            if pkey and os.path.isfile(pkey):
-                kw["key_filename"] = pkey
-            elif pwd:
-                kw["password"] = pwd
-
-            self._ssh.connect(**kw)
+            ssh.connect(**ssh_connect_kwargs(self._profilo))
+            if self._chiuso:   # scheda chiusa mentre connettevamo
+                ssh.close()
+                return
+            self._ssh = ssh
             GLib.idle_add(self._set_status, f"✔ Connesso a {host}")
             self._leggi_crontab()
         except paramiko.ssh_exception.SSHException as e:
@@ -431,12 +440,22 @@ class CronWidget(Gtk.Box):
         if not self._ssh:
             return
         try:
-            _, stdout, _ = self._ssh.exec_command("crontab -l 2>/dev/null", timeout=10)
-            text = stdout.read().decode("utf-8", errors="replace")
-            rows = _parse_crontab(text)
-            GLib.idle_add(self._popola, rows)
+            _, stdout, stderr = self._ssh.exec_command("LC_ALL=C crontab -l", timeout=10)
+            # surrogateescape: i byte non UTF-8 tornano identici al salvataggio
+            text = stdout.read().decode("utf-8", errors="surrogateescape")
+            err = stderr.read().decode("utf-8", errors="replace").strip()
+            rc = stdout.channel.recv_exit_status()
+            if rc != 0 and "no crontab" not in err.lower():
+                raise RuntimeError(err or f"crontab -l: exit {rc}")
+            GLib.idle_add(self._caricamento_riuscito, _parse_crontab(text))
         except Exception as e:
             GLib.idle_add(self._set_status, f"✖ Lettura crontab: {e}")
+
+    def _caricamento_riuscito(self, rows: list):
+        self._caricato = True
+        for b in self._btn_modifica:
+            b.set_sensitive(True)
+        self._popola(rows)
 
     def _scrivi_crontab(self):
         with self._write_lock:
@@ -452,12 +471,12 @@ class CronWidget(Gtk.Box):
         try:
             text = _rows_to_crontab(self._rows)
             stdin, stdout, stderr = self._ssh.exec_command("crontab -", timeout=10)
-            stdin.write(text.encode("utf-8"))
+            stdin.write(text.encode("utf-8", errors="surrogateescape"))
             stdin.channel.shutdown_write()
-            stdout.channel.recv_exit_status()
+            rc = stdout.channel.recv_exit_status()
             err = stderr.read().decode("utf-8", errors="replace").strip()
-            if err:
-                GLib.idle_add(self._set_status, f"✖ {err}")
+            if rc != 0 or err:
+                GLib.idle_add(self._set_status, f"✖ {err or f'crontab: exit {rc}'}")
             else:
                 GLib.idle_add(self._set_status, "✔ Crontab salvato")
         except Exception as e:
@@ -471,6 +490,7 @@ class CronWidget(Gtk.Box):
                 threading.Thread(target=self._scrivi_crontab, daemon=True).start()
 
     def _chiudi(self):
+        self._chiuso = True
         if self._ssh:
             try:
                 self._ssh.close()
@@ -533,6 +553,8 @@ class CronWidget(Gtk.Box):
         threading.Thread(target=self._scrivi_crontab, daemon=True).start()
 
     def _on_add(self, _btn=None):
+        if not self._caricato:
+            return
         dlg = _CronEntryDialog(parent=self.get_toplevel())
         if dlg.run() == Gtk.ResponseType.OK:
             entry = dlg.get_entry()
@@ -543,6 +565,8 @@ class CronWidget(Gtk.Box):
         dlg.destroy()
 
     def _on_edit(self, _btn=None):
+        if not self._caricato:
+            return
         idx, row = self._sel_idx_and_row()
         if row is None:
             return

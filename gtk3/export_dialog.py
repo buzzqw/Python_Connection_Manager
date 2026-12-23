@@ -9,7 +9,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 import config_manager
 import exporter
-from gi.repository import Gtk
+from gi.repository import GLib, Gtk
 from translations import t
 
 
@@ -152,6 +152,6 @@ class ExportDialog(Gtk.Dialog):
             try:
                 exporter.esporta_su_file(contenuto, path)
                 msg = t("export.done_msg", n=n, path=path)
-                self._lbl_result.set_markup(f"<span foreground='green'>✓ {msg}</span>")
+                self._lbl_result.set_markup(f"<span foreground='green'>✓ {GLib.markup_escape_text(msg)}</span>")
             except Exception as e:  # noqa: BLE001
-                self._lbl_result.set_markup(f"<span foreground='red'>{t('error.export')}: {e}</span>")
+                self._lbl_result.set_markup(f"<span foreground='red'>{t('error.export')}: {GLib.markup_escape_text(str(e))}</span>")

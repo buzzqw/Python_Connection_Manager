@@ -122,7 +122,7 @@ from session_panel import SessionPanel
 from session_dialog import SessionDialog
 import protocols
 from protocols import refresh_from_plugins as _refresh_protocols
-from session_command import build_command, ssh_master_active
+from session_command import _normalize_mode, argv_terminale_esterno, build_command, host_uri, ssh_master_active
 from settings_dialog import SettingsDialog
 from tunnel_manager import (TunnelManagerDialog, get_active_tunnels, stop_tunnel,
                             reattach_tunnels, get_recent_tunnels, start_tunnel,
@@ -175,6 +175,19 @@ def _load_icon(name: str, size: int = 24):
 # ===========================================================================
 # Finestra principale
 # ===========================================================================
+
+# Etichetta "terminale interno" in tutte le lingue: e' salvata tradotta.
+_TERMINALE_INTERNO = {v.lower() for v in _tr._T["sd.open_int_terminal"].values()}
+
+
+def _porta_predefinita(dati: dict) -> str:
+    """Porta del protocollo quando il profilo non la indica."""
+    proto = dati.get("protocol", "ssh")
+    if proto == "ftp" or (proto == "file_transfer" and
+                          str(dati.get("ft_protocol", "SFTP")).upper() != "SFTP"):
+        return "21"
+    return {"spice": "5901"}.get(proto) or protocols.DEFAULT_PORT.get(proto) or "22"
+
 
 def _askpass_autodelete(widget, path, timeout_ms=120000):
     """Elimina lo script SSH_ASKPASS quando il processo termina (o dopo timeout_ms).
@@ -246,6 +259,7 @@ class MainWindow(Gtk.ApplicationWindow):
         # Rimuove l'icona anche quando l'app termina senza passare da _on_close
         # (es. annullamento dello sblocco credenziali).
         app.connect("shutdown", lambda *_: self._disattiva_tray())
+
 
         self._auto_lock_timer = 0
         self._avvia_auto_lock()
@@ -387,16 +401,20 @@ class MainWindow(Gtk.ApplicationWindow):
         return False
 
     _UNLOCK_MAX_TENTATIVI = 3
+    _gia_sbloccato = False   # True dopo il primo sblocco riuscito
 
     def _esegui_unlock_dialog(self):
         """Mostra il dialog password e sblocca le credenziali.
 
         Consente fino a _UNLOCK_MAX_TENTATIVI tentativi senza dover
         riavviare l'app: alla password sbagliata il dialog si riapre subito.
-        Se l'utente annulla, o esaurisce i tentativi, l'app si chiude
-        (senza sblocco le sessioni cifrate sarebbero comunque inutilizzabili)."""
+        Se l'utente annulla, o esaurisce i tentativi, all'avvio l'app si
+        chiude (senza sblocco le sessioni cifrate sarebbero inutilizzabili).
+        Dopo un blocco automatico invece resta aperta: chiuderla terminerebbe
+        le sessioni in corso."""
         import crypto_manager
         tentativi = 0
+        chiudi_app = not self._gia_sbloccato
 
         while tentativi < self._UNLOCK_MAX_TENTATIVI:
             dlg = _CryptoUnlockDialog(parent=self)
@@ -405,10 +423,13 @@ class MainWindow(Gtk.ApplicationWindow):
             dlg.destroy()
 
             if resp != Gtk.ResponseType.OK:
-                self.get_application().quit()
+                if chiudi_app:
+                    self.get_application().quit()
                 return
 
             if pwd and crypto_manager.unlock(pwd):
+                self._gia_sbloccato = True
+                self._reset_auto_lock()
                 self._pannello.aggiorna()
                 self._aggiorna_welcome_recenti()
                 falliti = config_manager.decrypt_failures()
@@ -432,13 +453,15 @@ class MainWindow(Gtk.ApplicationWindow):
                 text=t("crypto.unlock.wrong_master"),
                 secondary_text=(
                     f"Tentativi rimasti: {rimanenti}" if rimanenti > 0
-                    else "Troppi tentativi errati: l'applicazione verrà chiusa."
+                    else ("Troppi tentativi errati: l'applicazione verrà chiusa."
+                          if chiudi_app else "Troppi tentativi errati.")
                 )
             )
             err.run()
             err.destroy()
 
-        self.get_application().quit()
+        if chiudi_app:
+            self.get_application().quit()
 
     # ------------------------------------------------------------------
     # Costruzione UI
@@ -463,6 +486,7 @@ class MainWindow(Gtk.ApplicationWindow):
     def _lock_now(self):
         import crypto_manager
         if crypto_manager.is_enabled() and crypto_manager.is_unlocked():
+            self._gia_sbloccato = True
             crypto_manager.lock()
             _log.info("Cifratura bloccata per inattività")
         self._auto_lock_timer = 0
@@ -504,6 +528,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._notebook.set_scrollable(True)
         self._notebook.set_show_border(False)
         self._notebook.connect("switch-page", self._on_switch_tab)
+        self._notebook.connect("page-reordered", self._on_pagina_riordinata)
         self._notebook.connect("button-press-event", self._on_nb_button_press)
         self._paned_term.pack1(self._notebook, True, True)
 
@@ -1191,6 +1216,10 @@ class MainWindow(Gtk.ApplicationWindow):
     # ------------------------------------------------------------------
 
     def _on_connetti(self, panel, nome: str, dati: dict):
+        # Utente/porta indicati in una URI prevalgono sul profilo salvato, che
+        # qui sotto viene ricaricato.
+        override = dati.get("_uri_override") or {}
+
         # Dopo il blocco automatico il pannello puo' ancora contenere i valori
         # ENC:. Sblocca e ricarica il profilo prima di passarli a un client.
         try:
@@ -1233,6 +1262,8 @@ class MainWindow(Gtk.ApplicationWindow):
             dati = dict(profili_correnti[nome])
         else:
             dati = dict(dati)
+        dati.pop("_uri_override", None)
+        dati.update(override)
 
         if any(str(dati.get(field, "")).startswith("ENC:")
                for field in ("user", "password", "totp_secret")):
@@ -1243,6 +1274,11 @@ class MainWindow(Gtk.ApplicationWindow):
             return
 
         use_gateway = self._needs_ssh_gateway(dati)
+        if proto in ("ssh", "mosh", "telnet", "serial") and not (wol_mac or use_gateway):
+            # build_command() antepone gia' il comando nel terminale, dove
+            # l'output e' visibile e si puo' rispondere a un prompt (sudo):
+            # eseguirlo anche qui lo lancerebbe due volte.
+            pre_cmd = ""
         tunnel_assoc = (str(dati.get("tunnel", "") or "").strip()
                         if dati.get("tunnel_start") else "")
 
@@ -1256,13 +1292,12 @@ class MainWindow(Gtk.ApplicationWindow):
                             GLib.idle_add(self._warn, f"{t('tunnel.start_failed')} ({tunnel_assoc}): {err}")
                             return
                     if pre_cmd:
-                        timeout = dati_loc.get("pre_cmd_timeout", 15)
-                        try:
-                            import shlex as _shlex_pre
-                            subprocess.run(_shlex_pre.split(pre_cmd), shell=False, timeout=timeout)
-                        except Exception as e:
-                            GLib.idle_add(self._warn, f"Pre-cmd fallito: {e}")
+                        err = self._esegui_pre_cmd(
+                            pre_cmd, dati_loc.get("pre_cmd_timeout", 15))
+                        if err:
+                            GLib.idle_add(self._warn, f"Pre-cmd fallito: {err}")
                             return
+                        dati_loc["pre_cmd"] = ""   # gia' eseguito
                     if wol_mac:
                         err = self._invia_wol(wol_mac, dati_loc.get("wol_wait", 20))
                         if err:
@@ -1276,6 +1311,7 @@ class MainWindow(Gtk.ApplicationWindow):
                         dati_loc["_gateway_tunnel"] = gw_proc
                         dati_loc["_gateway_local_port"] = str(local_port)
                         dati_loc["_gateway_target_host"] = dati_loc.get("host", "")
+                        dati_loc["_gateway_target_port"] = dati_loc.get("port", "")
                     GLib.idle_add(self._apri_protocollo, proto, nome, dati_loc)
                 except Exception as exc:
                     _log.error("Errore nel thread di connessione (_bg): %s", exc, exc_info=True)
@@ -1284,6 +1320,20 @@ class MainWindow(Gtk.ApplicationWindow):
             return
 
         self._apri_protocollo(proto, nome, dati)
+
+    @staticmethod
+    def _esegui_pre_cmd(comando: str, timeout) -> str:
+        """Esegue il comando locale come nel terminale (/bin/sh). Restituisce
+        "" se esce con 0, altrimenti il motivo: in quel caso non ci si connette."""
+        try:
+            esito = subprocess.run(["/bin/sh", "-c", comando],
+                                   stdin=subprocess.DEVNULL,
+                                   timeout=float(timeout) or None)
+        except subprocess.TimeoutExpired:
+            return f"timeout ({timeout}s)"
+        except (OSError, TypeError, ValueError) as e:
+            return str(e)
+        return f"exit code {esito.returncode}" if esito.returncode else ""
 
     def _needs_ssh_gateway(self, dati: dict) -> bool:
         """Check if this connection needs an SSH gateway tunnel."""
@@ -1307,7 +1357,20 @@ class MainWindow(Gtk.ApplicationWindow):
         forwarded = dict(dati)
         forwarded["host"] = "127.0.0.1"
         forwarded["port"] = str(local_port)
+        if dati.get("protocol") in ("rdp", "vnc"):
+            # Il tunnel porta solo la porta grafica: il pannello SFTP userebbe
+            # 127.0.0.1 e invierebbe le credenziali all'SSH del PC locale.
+            forwarded["sftp_browser"] = False
         return forwarded
+
+    @staticmethod
+    def _dati_senza_gateway(dati: dict) -> dict:
+        """Profilo originale di una scheda aperta attraverso il gateway."""
+        originali = {k: v for k, v in dati.items() if not k.startswith("_gateway_")}
+        if dati.get("_gateway_local_port"):
+            originali["host"] = dati.get("_gateway_target_host", "")
+            originali["port"] = dati.get("_gateway_target_port", "")
+        return originali
 
     def _start_ssh_gateway(self, dati: dict) -> tuple:
         """Start an SSH tunnel to the jump host for gateway access.
@@ -1318,9 +1381,9 @@ class MainWindow(Gtk.ApplicationWindow):
 
         jump_host = dati.get("jump_host", "").strip()
         jump_user = dati.get("jump_user", "").strip()
-        jump_port = dati.get("jump_port", "22").strip()
-        target_host = dati.get("host", "").strip()
-        target_port = dati.get("port", "").strip()
+        jump_port = str(dati.get("jump_port") or "22").strip()
+        target_host = host_uri(dati.get("host", "").strip())
+        target_port = str(dati.get("port") or "").strip() or _porta_predefinita(dati)
         pkey = dati.get("private_key", "").strip()
         pwd = dati.get("password", "")
 
@@ -1343,7 +1406,7 @@ class MainWindow(Gtk.ApplicationWindow):
             cmd.extend(["-i", pkey])
 
         target = f"{jump_user}@{jump_host}" if jump_user else jump_host
-        cmd.extend(["-L", f"{local_port}:{target_host}:{target_port}", target])
+        cmd.extend(["-L", f"127.0.0.1:{local_port}:{target_host}:{target_port}", "--", target])
 
         env = os.environ.copy()
         askpass = None
@@ -1377,7 +1440,9 @@ class MainWindow(Gtk.ApplicationWindow):
                         os.unlink(askpass)
                 threading.Thread(target=_cleanup_askpass, daemon=True).start()
 
-            for _ in range(60):
+            # Oltre ConnectTimeout (10s): autenticazione e avvio dell'inoltro.
+            scadenza = time.monotonic() + 20
+            while time.monotonic() < scadenza:
                 time.sleep(0.1)
                 try:
                     s = _sock.create_connection(("127.0.0.1", local_port), timeout=0.5)
@@ -1486,10 +1551,10 @@ class MainWindow(Gtk.ApplicationWindow):
 
         if dati_match:
             dati = dict(dati_match)
-            if user:
-                dati["user"] = user
-            if port:
-                dati["port"] = port
+            override = {k: v for k, v in (("user", user), ("port", port)) if v}
+            if override:
+                dati.update(override)
+                dati["_uri_override"] = override
             self._on_connetti(None, nome_match, dati)
             return
 
@@ -1538,6 +1603,8 @@ class MainWindow(Gtk.ApplicationWindow):
                 self._apri_protocollo_plugin(proto, nome, dati)
             elif proto in ("ssh", "telnet", "mosh", "serial", "exec"):
                 self._apri_terminale(nome, dati)
+            elif self._apri_ft_non_integrato(proto, nome, dati):
+                pass
             elif proto == "sftp" or (proto == "file_transfer" and dati.get("ft_protocol", "SFTP") == "SFTP"):
                 self._apri_sftp(nome, dati)
             elif proto in ("ftp", "file_transfer"):
@@ -1568,6 +1635,26 @@ class MainWindow(Gtk.ApplicationWindow):
                 "duration": _dur,
                 "status":   _status,
             })
+
+    def _apri_ft_non_integrato(self, proto: str, nome: str, dati: dict) -> bool:
+        """Apre SFTP/FTP in terminale o nel file manager, se il profilo lo
+        chiede. False = usare il browser integrato."""
+        if proto not in ("sftp", "ftp", "file_transfer"):
+            return False
+        ftp = proto == "ftp" or (proto == "file_transfer" and
+                                 dati.get("ft_protocol", "SFTP") != "SFTP")
+        campo = "ftp_open_mode" if ftp else "sftp_open_mode"
+        modo = _normalize_mode(dati.get(campo, protocols.MODE_BROWSER_INT), campo)
+        if modo in (protocols.MODE_TERM_INT, protocols.MODE_TERM_EXT):
+            self._apri_terminale(nome, dati)
+            return True
+        if modo == protocols.MODE_BROWSER_EXT:
+            self._resolve_credentials(dati)
+            cmd, _modo = build_command(dati)
+            subprocess.Popen(["/bin/sh", "-c", cmd], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        return False
 
     def _apri_terminale(self, nome: str, dati: dict):
         self._resolve_credentials(dati)
@@ -1610,28 +1697,12 @@ class MainWindow(Gtk.ApplicationWindow):
 
         # Modalità terminale ESTERNO: lancia nel terminal emulator scelto
         if modalita and modalita.endswith("_term_ext"):
-            term = dati.get("terminal_type", "Terminale Interno")
-            if term and term != "Terminale Interno":
-                import shlex
+            # L'etichetta "terminale interno" e' salvata nella lingua in uso.
+            term = dati.get("terminal_type", "")
+            if term and term.lower() not in _TERMINALE_INTERNO:
                 _press_enter_msg = t("term_ext.press_enter")
                 inner = cmd + f"; echo ''; read -rp '{_press_enter_msg}' _x"
-                inner_q = shlex.quote(inner)
-                term_lower = term.lower()
-                if "xfce4-terminal" in term_lower:
-                    args = [term, f"--command=bash -c {inner_q}"]
-                elif "gnome-terminal" in term_lower or "mate-terminal" in term_lower:
-                    args = [term, "--", "bash", "-c", inner]
-                elif "konsole" in term_lower:
-                    args = [term, "-e", "bash", "-c", inner]
-                elif "tilix" in term_lower:
-                    args = [term, "-e", f"bash -c {inner_q}"]
-                elif "alacritty" in term_lower:
-                    args = [term, "-e", "bash", "-c", inner]
-                elif "kitty" in term_lower or "foot" in term_lower:
-                    args = [term, "bash", "-c", inner]
-                else:
-                    # xterm e generici: -e bash -c CMD
-                    args = [term, "-e", "bash", "-c", inner]
+                args = argv_terminale_esterno(term, inner)
                 proc_env = None
                 if env_extra:
                     proc_env = os.environ.copy()
@@ -1774,8 +1845,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
         widget = pcm_create_widget(proto, dati, self)
         if widget is not None:
-            widget._pcm_dati = dati
             container = self._sftp_browser_paned(widget, dati)
+            container._pcm_dati = dati
             container.show_all()
             self._append_tab(container, nome, lambda: self._chiudi_tab(container))
             return
@@ -1783,7 +1854,12 @@ class MainWindow(Gtk.ApplicationWindow):
         cmd, modalita = pcm_build_command(proto, dati)
         log_dir = dati.get("log_dir", "") if dati.get("log_output") else ""
 
-        if modalita == "embedded":
+        if modalita == "external" and cmd:
+            # Client grafico esterno: come per VNC/RDP l'output resta visibile
+            # nella scheda.
+            cmd = f'{cmd}; echo; read -rp "{t("term_ext.press_enter")}" _x'
+
+        if modalita in ("embedded", "external") and cmd:
             widget = TerminalWidget.da_profilo(dati, log_dir=log_dir)
             widget.comando_display = nome
             widget.comando_originale = cmd
@@ -2437,6 +2513,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self._tab_dots[widget] = dot
         widget._tab_close_btn = btn
         widget._pcm_tab_nome = nome
+        widget._pcm_profilo = nome   # non cambia se la scheda viene rinominata
         self._widget_nb_map[widget] = self._notebook
         self._notebook.append_page(widget, lbl_box)
         self._notebook.set_tab_reorderable(widget, True)
@@ -2551,6 +2628,22 @@ class MainWindow(Gtk.ApplicationWindow):
             self._pulisci_widget_tree(w.get_child1())
             self._pulisci_widget_tree(w.get_child2())
 
+    def _libera_risorse(self, page):
+        """Ferma processi, connessioni, gateway e riconnessione di una scheda."""
+        dati = getattr(page, "_pcm_dati", None)
+        if dati and dati.get("_gateway_tunnel"):
+            try:
+                dati["_gateway_tunnel"].terminate()
+            except Exception as e:
+                _log.debug("Terminazione gateway tunnel fallita: %s", e)
+        self._pulisci_widget_tree(page)
+        # Il timer appartiene al terminale, che puo' stare dentro un Paned.
+        tw = self._widget_terminale(page)
+        timer = getattr(tw, "_pcm_reconnect_timer", 0)
+        if timer:
+            GLib.source_remove(timer)
+            tw._pcm_reconnect_timer = 0
+
     def _parcheggia_tab(self, notebook=None, idx: int = -1):
         """Stacca la scheda dal notebook lasciando vivo il processo.
 
@@ -2629,7 +2722,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
         self._parcheggiate.remove(entry)
         w = entry["widget"]
-        self._pulisci_widget_tree(w)
+        self._libera_risorse(w)
         self._tab_labels.pop(w, None)
         self._tab_dots.pop(w, None)
         self._widget_nb_map.pop(w, None)
@@ -2750,7 +2843,7 @@ class MainWindow(Gtk.ApplicationWindow):
             mi_dup = Gtk.MenuItem(label=t("tab.duplicate"))
             mi_dup.connect(
                 "activate",
-                lambda _b, d=dati_tab, n=nome_tab: self._apri_protocollo(d.get("protocol", "ssh"), n, dict(d)),
+                lambda _b, w=page: self._duplica_tab(w),
             )
             menu.append(mi_dup)
 
@@ -2770,6 +2863,16 @@ class MainWindow(Gtk.ApplicationWindow):
 
         menu.show_all()
         menu.popup_at_pointer(event)
+
+    def _duplica_tab(self, page):
+        dati = dict(page._pcm_dati)
+        nome = getattr(page, "_pcm_profilo", "") or self._get_tab_nome(page)
+        if dati.get("_gateway_tunnel"):
+            # Ogni scheda ha il suo tunnel: condividerlo interromperebbe
+            # l'altra alla prima chiusura.
+            self._on_connetti(None, nome, self._dati_senza_gateway(dati))
+        else:
+            self._apri_protocollo(dati.get("protocol", "ssh"), nome, dati)
 
     def _chiudi_altre_schede(self, notebook: Gtk.Notebook, target_page: Gtk.Widget):
         """Chiude tutte le schede del notebook tranne quella selezionata (e la welcome page)."""
@@ -2795,6 +2898,14 @@ class MainWindow(Gtk.ApplicationWindow):
                 if getattr(p, "_pcm_pinned", False):
                     continue
                 self._chiudi_tab(p)
+
+    def _on_pagina_riordinata(self, nb, _page, _num):
+        """La Home resta la prima scheda: diversi comandi la escludono per indice."""
+        for i in range(1, nb.get_n_pages()):
+            pagina = nb.get_nth_page(i)
+            if isinstance(pagina, WelcomeWidget):
+                nb.reorder_child(pagina, 0)
+                return
 
     def _on_nb_button_press(self, nb, event):
         if event.button != 3:
@@ -2918,23 +3029,19 @@ class MainWindow(Gtk.ApplicationWindow):
                 if resp != Gtk.ResponseType.YES:
                     return  # l'utente ha annullato
 
-        # Cleanup processo gateway SSH (tunnel per RDP/VNC tramite jump host)
-        _dati = getattr(widget, "_pcm_dati", None)
-        if _dati and _dati.get("_gateway_tunnel"):
-            try:
-                _dati["_gateway_tunnel"].terminate()
-            except Exception as e:
-                _log.debug("Terminazione gateway tunnel fallita: %s", e)
+        if hasattr(widget, "ha_modifiche") and widget.ha_modifiche():
+            dlg = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.YES_NO,
+                text=t("tab.close_unsaved").format(name=self._get_tab_nome(widget)))
+            resp = dlg.run()
+            dlg.destroy()
+            if resp != Gtk.ResponseType.YES:
+                return
 
-        # Cleanup processi
-        self._pulisci_widget_tree(widget)
-        # Cleanup timer di riconnessione
-        if hasattr(widget, "_pcm_reconnect_timer"):
-            try:
-                GLib.source_remove(widget._pcm_reconnect_timer)
-            except Exception as e:
-                _log.debug("Rimozione timer riconnessione fallita: %s", e)
-        nb.remove_page(idx)
+        self._libera_risorse(widget)
+        nb.remove_page(nb.page_num(widget))
         self._tab_labels.pop(widget, None)
         self._tab_dots.pop(widget, None)
         self._widget_nb_map.pop(widget, None)
@@ -2947,13 +3054,24 @@ class MainWindow(Gtk.ApplicationWindow):
             self._aggiorna_split_indicator("single")
         self._pannello.aggiorna_sessioni_aperte(self._get_open_session_names())
 
+    @staticmethod
+    def _programma_riconnessione(widget):
+        def _riconnetti():
+            widget._pcm_reconnect_timer = 0
+            widget._pcm_reconnect()
+            return False
+        widget._pcm_reconnect_timer = GLib.timeout_add(
+            getattr(widget, "_pcm_reconnect_delay", 5) * 1000, _riconnetti)
+
     def _on_processo_terminato(self, widget, tab_label=None):
         """Marca la tab come terminata. Se auto_reconnect, programma riconnessione."""
         # Scheda parcheggiata: non è in nessun notebook, aggiorna solo il nome
         for entry in getattr(self, "_parcheggiate", []):
-            if entry.get("widget") is widget:
+            if self._widget_terminale(entry.get("widget")) is widget:
                 nome = entry.get("nome", "")
-                if nome and not nome.startswith("✖"):
+                if getattr(widget, "_pcm_reconnect", None):
+                    self._programma_riconnessione(widget)
+                elif nome and not nome.startswith("✖"):
                     entry["nome"] = f"✖ {nome}"
                 self._aggiorna_parcheggiate()
                 return
@@ -2966,7 +3084,7 @@ class MainWindow(Gtk.ApplicationWindow):
                     delay = getattr(widget, "_pcm_reconnect_delay", 5)
                     nome_clean = nome.lstrip("↻✖ ") if nome else ""
                     self._set_tab_nome(page, f"↻ {nome_clean} ({delay}s)")
-                    widget._pcm_reconnect_timer = GLib.timeout_add(delay * 1000, reconnect)
+                    self._programma_riconnessione(widget)
                 else:
                     if nome and not nome.startswith("✖"):
                         self._set_tab_nome(page, f"✖ {nome}")
@@ -2981,6 +3099,27 @@ class MainWindow(Gtk.ApplicationWindow):
     # ------------------------------------------------------------------
     # Azioni menu / toolbar
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _nome_libero(nome: str, profili: dict) -> str:
+        """Nome non usato: salvare con un nome esistente sovrascriverebbe
+        senza avviso l'altra sessione."""
+        if nome not in profili:
+            return nome
+        n = 2
+        while f"{nome} {n}" in profili:
+            n += 1
+        return f"{nome} {n}"
+
+    def _salva_profili(self, profili: dict) -> bool:
+        """Salva e aggiorna la sidebar; se il salvataggio fallisce lo segnala
+        e mostra cio' che e' davvero su disco."""
+        if config_manager.save_profiles(profili):
+            self._pannello.aggiorna(profili)
+            return True
+        self._pannello.aggiorna()
+        self._warn(t("settings.save_failed"))
+        return False
 
     def _on_nuova_sessione(self, gruppo: str = ""):
         # Evita di costruire il dialogo con credenziali ancora cifrate: in
@@ -3001,19 +3140,50 @@ class MainWindow(Gtk.ApplicationWindow):
                        exc, exc_info=True)
             self._warn(t("sd.open_error", error=str(exc)))
             return
-        resp = dlg.run()
-        if resp == Gtk.ResponseType.CANCEL:
-            dlg.destroy()
-            return
-        nome, dati = dlg.get_data()
-        profili = config_manager.load_profiles()
-        profili[nome] = dati
-        config_manager.save_profiles(profili)
-        self._pannello.aggiorna(profili)
+        self._esegui_dialogo_sessione(dlg)
+
+    def _esegui_dialogo_sessione(self, dlg, nome_attuale: str = ""):
+        """Esegue il dialogo sessione e salva. *nome_attuale* è il profilo che
+        si sta modificando; vuoto se la sessione è nuova."""
+        stato = {"nome": nome_attuale}
+
+        def _salva() -> bool:
+            nome, dati = dlg.get_data()
+            profili = config_manager.load_profiles()
+            vecchio = stato["nome"]
+            if config_manager.is_favorite(profili.get(vecchio) or {}):
+                dati["favorite"] = True
+            if nome != vecchio:
+                era_template = bool((profili.pop(vecchio, None) or {}).get("is_template"))
+                nome = self._nome_libero(nome, profili)
+                if era_template:
+                    # Le sessioni derivate seguono il template rinominato.
+                    for p in profili.values():
+                        if isinstance(p, dict) and p.get("template_name") == vecchio:
+                            p["template_name"] = nome
+                            if p.get("_inherits_from") == vecchio:
+                                p["_inherits_from"] = nome
+            profili[nome] = dati
+            if not self._salva_profili(profili):
+                return False
+            if vecchio and nome != vecchio:
+                config_manager.rename_session_refs(vecchio, nome)
+            stato.update(nome=nome, dati=dati)
+            dlg.entry_nome.set_text(nome)
+            return True
+
+        dlg.on_applica = _salva
+        while True:
+            resp = dlg.run()
+            if resp == Gtk.ResponseType.CANCEL:
+                dlg.destroy()
+                return
+            # Salvataggio fallito: il dialogo resta aperto con i dati inseriti.
+            if _salva():
+                break
         dlg.destroy()
         if resp in (100, 101):
-            from session_panel import SessionPanel
-            self._on_connetti(None, nome, dati)
+            self._on_connetti(None, stato["nome"], stato["dati"])
 
     def _on_terminale_locale(self):
         # Usa tutte le impostazioni globali del terminale (tema, font,
@@ -3027,65 +3197,37 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _on_modifica_sessione(self, panel, nome: str, dati: dict):
         dlg = SessionDialog(parent=self, nome=nome, dati=dati)
-        resp = dlg.run()
-        if resp == Gtk.ResponseType.CANCEL:
-            dlg.destroy()
-            return
-        nuovo_nome, nuovi_dati = dlg.get_data()
-        if dati.get("favorite"):
-            nuovi_dati["favorite"] = True
-        profili = config_manager.load_profiles()
-        if nome != nuovo_nome and nome in profili:
-            del profili[nome]
-        profili[nuovo_nome] = nuovi_dati
-        config_manager.save_profiles(profili)
-        self._pannello.aggiorna(profili)
-        dlg.destroy()
-        if resp in (100, 101):
-            self._on_connetti(None, nuovo_nome, nuovi_dati)
+        self._esegui_dialogo_sessione(dlg, nome)
 
     def _on_elimina_sessione(self, panel, nome: str):
         profili = config_manager.load_profiles()
         if nome in profili:
             del profili[nome]
-            config_manager.save_profiles(profili)
-            self._pannello.aggiorna(profili)
+            self._salva_profili(profili)
         else:
             self._pannello.aggiorna()
 
     def _on_duplica_sessione(self, panel, nome: str):
         profili = config_manager.load_profiles()
         if nome in profili:
-            nuovo_nome = f"{nome} (copia)"
+            nuovo_nome = self._nome_libero(f"{nome} (copia)", profili)
             profili[nuovo_nome] = dict(profili[nome])
             profili[nuovo_nome].pop("favorite", None)
             # Una copia non è più collegata all'alias di ~/.ssh/config.
             profili[nuovo_nome].pop("_sorgente", None)
             profili[nuovo_nome].pop("_ssh_alias", None)
-            config_manager.save_profiles(profili)
-            self._pannello.aggiorna(profili)
+            self._salva_profili(profili)
         else:
             self._pannello.aggiorna()
 
     def _on_clona_modifica_sessione(self, panel, nome: str, dati: dict):
-        nuovo_nome = f"{nome} (copia)"
+        nuovo_nome = self._nome_libero(f"{nome} (copia)", config_manager.load_profiles())
         nuovi_dati = dict(dati)
         nuovi_dati.pop("favorite", None)
         nuovi_dati.pop("_sorgente", None)
         nuovi_dati.pop("_ssh_alias", None)
         dlg = SessionDialog(parent=self, nome=nuovo_nome, dati=nuovi_dati)
-        resp = dlg.run()
-        if resp == Gtk.ResponseType.CANCEL:
-            dlg.destroy()
-            return
-        salvato_nome, salvato_dati = dlg.get_data()
-        profili = config_manager.load_profiles()
-        profili[salvato_nome] = salvato_dati
-        config_manager.save_profiles(profili)
-        self._pannello.aggiorna(profili)
-        dlg.destroy()
-        if resp in (100, 101):
-            self._on_connetti(None, salvato_nome, salvato_dati)
+        self._esegui_dialogo_sessione(dlg)
 
     def _on_ping_gruppo(self, panel, gruppo: str):
         from group_health_dialog import GroupHealthDialog
@@ -3327,6 +3469,7 @@ class MainWindow(Gtk.ApplicationWindow):
         dlg.destroy()
         if resp == Gtk.ResponseType.OK:
             self._settings = config_manager.load_settings()
+            self._reset_auto_lock()
             self._riapplica_accels()
             self._applica_impostazioni_tray()
             _tr.init_from_settings()
@@ -3508,7 +3651,7 @@ class MainWindow(Gtk.ApplicationWindow):
                     _msg(_res, "green")
                     GLib.idle_add(self._pannello.aggiorna)
                 except Exception as e:
-                    _msg(t("import.error", e=e))
+                    _msg(GLib.markup_escape_text(t("import.error", e=e)))
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -3542,10 +3685,10 @@ class MainWindow(Gtk.ApplicationWindow):
                 data["group"] = "Port scan"
                 profiles[name] = data
                 added += 1
-            if added:
-                config_manager.save_profiles(profiles)
-                self._pannello.aggiorna(profiles)
-                self._status(t("port_scan.imported").format(count=added))
+            if not added or not self._salva_profili(profiles):
+                return False
+            self._status(t("port_scan.imported").format(count=added))
+            return True
 
         dlg = PortScanDialog(self, import_results)
         dlg.run()
@@ -3589,6 +3732,7 @@ class MainWindow(Gtk.ApplicationWindow):
         dlg = QuickSwitcherDialog(parent=self, on_connect=lambda n, d: self._on_connetti(None, n, d),
                                   actions=azioni)
         dlg.run()
+        dlg.destroy()      # la X termina run() senza chiudere la finestra
 
     # ------------------------------------------------------------------
     # Connectivity test / ping
@@ -3597,9 +3741,9 @@ class MainWindow(Gtk.ApplicationWindow):
     def _on_ping_sessione(self, _panel, nome: str, dati: dict):
         host = dati.get("host", "")
         try:
-            port = int(dati.get("port", 22))
+            port = int(dati.get("port") or _porta_predefinita(dati))
         except (ValueError, TypeError):
-            port = 22
+            port = int(_porta_predefinita(dati))
 
         dlg = Gtk.MessageDialog(
             transient_for=self,
@@ -3831,7 +3975,6 @@ class MainWindow(Gtk.ApplicationWindow):
         btn_csv = Gtk.Button(label=t("audit.export_csv"))
         def _esporta_csv(_b):
             import csv
-            import io
             fc = Gtk.FileChooserDialog(
                 title=t("audit.csv_title"), transient_for=dlg,
                 action=Gtk.FileChooserAction.SAVE
@@ -3842,9 +3985,16 @@ class MainWindow(Gtk.ApplicationWindow):
             if fc.run() == Gtk.ResponseType.OK:
                 path = fc.get_filename()
                 log  = config_manager.audit_load()
-                with open(path, "w", newline="", encoding="utf-8") as f:
-                    w = csv.DictWriter(f, fieldnames=["ts","session","host","proto","duration","status"])
-                    w.writeheader(); w.writerows(log)
+                try:
+                    with open(path, "w", newline="", encoding="utf-8") as f:
+                        # Le voci contengono anche l'hash della catena di audit.
+                        w = csv.DictWriter(
+                            f, fieldnames=["ts", "session", "host", "proto", "duration", "status"],
+                            extrasaction="ignore")
+                        w.writeheader()
+                        w.writerows(log)
+                except OSError as e:
+                    self._warn(str(e))
             fc.destroy()
         btn_csv.connect("clicked", _esporta_csv)
 
@@ -3986,7 +4136,7 @@ class MainWindow(Gtk.ApplicationWindow):
         confirm = settings.get("general", {}).get("confirm_on_exit", True)
         # Conta tab aperte (escludi la tab benvenuto)
         n_tabs = (max(0, self._notebook.get_n_pages() - 1) +
-                  self._notebook2.get_n_pages())
+                  self._notebook2.get_n_pages() + len(self._parcheggiate))
 
         forza = getattr(self, "_forza_chiusura", False)
         self._forza_chiusura = False
@@ -4067,12 +4217,14 @@ class MainWindow(Gtk.ApplicationWindow):
         s_r = config_manager.load_settings()
         if s_r.get("general", {}).get("restore_sessions_on_start", False):
             restore_list = []
-            for nb in (self._notebook, self._notebook2):
-                for i in range(nb.get_n_pages()):
-                    pg = nb.get_nth_page(i)
+            pagine = [nb.get_nth_page(i) for nb in (self._notebook, self._notebook2)
+                      for i in range(nb.get_n_pages())]
+            pagine += [entry["widget"] for entry in self._parcheggiate]
+            for pg in pagine:
                     if pg and hasattr(pg, "_pcm_dati"):
-                        d = pg._pcm_dati
+                        d = self._dati_senza_gateway(pg._pcm_dati)
                         restore_list.append({
+                            "nome":        getattr(pg, "_pcm_profilo", ""),
                             "host":        d.get("host", ""),
                             "protocol":    d.get("protocol", "ssh"),
                             "port":        d.get("port", "22"),
@@ -4085,32 +4237,15 @@ class MainWindow(Gtk.ApplicationWindow):
         config_manager.save_settings(s_r)
 
         # Chiudi tutti i processi aperti
-        def _chiudi_ricorsivo(widget):
-            if hasattr(widget, "chiudi_processo"):
-                try:
-                    widget.chiudi_processo()
-                except Exception as e:
-                    _log.debug("chiudi_processo fallito: %s", e)
-            elif hasattr(widget, "get_child1"):
-                for child in (widget.get_child1(), widget.get_child2()):
-                    if child:
-                        _chiudi_ricorsivo(child)
-            _dati = getattr(widget, "_pcm_dati", None)
-            if _dati and _dati.get("_gateway_tunnel"):
-                try:
-                    _dati["_gateway_tunnel"].terminate()
-                except Exception as e:
-                    _log.debug("Terminazione gateway tunnel fallita: %s", e)
-
         for nb in (self._notebook, self._notebook2):
             for i in range(nb.get_n_pages()):
                 page = nb.get_nth_page(i)
                 if page is None:
                     continue
-                _chiudi_ricorsivo(page)
+                self._libera_risorse(page)
         # Sessioni parcheggiate: fuori dai notebook ma con processi attivi
         for entry in self._parcheggiate:
-            _chiudi_ricorsivo(entry.get("widget"))
+            self._libera_risorse(entry["widget"])
         if self._auto_lock_timer:
             GLib.source_remove(self._auto_lock_timer)
         if hasattr(self, "_timer_stato_live") and self._timer_stato_live:
@@ -4143,13 +4278,21 @@ class MainWindow(Gtk.ApplicationWindow):
                    dati.get("ft_protocol", ""))
             lookup[key] = (nome, dati)
 
+        nomi = []
         for ref in refs:
+            nome = ref.get("nome", "")
+            if nome in profili and profili[nome].get("protocol", "ssh") == ref.get("protocol", "ssh"):
+                nomi.append(nome)
+                continue
+            # Riferimenti salvati da versioni precedenti, senza nome.
             key = (ref.get("host", ""), ref.get("protocol", "ssh"),
                    str(ref.get("port", "22")), ref.get("user", ""),
                    ref.get("ft_protocol", ""))
             found = lookup.get(key)
             if found:
-                self._apri_protocollo(found[1].get("protocol", "ssh"), found[0], dict(found[1]))
+                nomi.append(found[0])
+        # Stesso percorso di un'apertura manuale: sblocco, gateway, pre-comando.
+        self._apri_sessioni_multiple(nomi)
 
         return False  # one-shot GLib.timeout_add
 
@@ -4229,7 +4372,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._status(t("status.connected", name=nome_pulito))
             dati = getattr(page, "_pcm_dati", None)
             if dati and dati.get("protocol") in ("ssh", "mosh", "vnc", "rdp"):
-                self._info_panel.aggiorna_per_sessione(dati)
+                self._info_panel.aggiorna_per_sessione(self._dati_senza_gateway(dati))
                 if self._zen_attivo:
                     # In modalità Zen il monitor resta attivo ma invisibile
                     self._info_panel.hide()
@@ -4298,7 +4441,9 @@ class MainWindow(Gtk.ApplicationWindow):
         import socket
         import time
         try:
-            mac_clean = mac.replace(":", "").replace("-", "")
+            mac_clean = "".join(c for c in mac if c not in ":-. ")
+            if len(mac_clean) != 12:
+                return f"MAC non valido: {mac}"
             payload = bytes.fromhex("FF" * 6 + mac_clean * 16)
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -4327,7 +4472,7 @@ class _SessionPickerDialog(Gtk.Dialog):
             transient_for=parent, modal=True, destroy_with_parent=True,
         )
         self.set_default_size(500, 500)
-        self._selected: list[str] = []
+        self._scelti: set[str] = set()
         self._profili = profili
         self._saved_clusters = config_manager.load_settings().get("saved_clusters", {})
 
@@ -4449,21 +4594,31 @@ class _SessionPickerDialog(Gtk.Dialog):
         store[path][0] = not store[path][0]
         self._update_count()
 
+    def _sincronizza(self):
+        """Riporta in _scelti lo stato delle righe visibili (le altre restano)."""
+        for row in self._store:
+            if row[0]:
+                self._scelti.add(row[1])
+            else:
+                self._scelti.discard(row[1])
+
     def _on_row_activated(self, tree, path, column):
         if column is not None:
             self.response(Gtk.ResponseType.OK)
 
     def _do_rebuild(self, filtro: str):
+        self._sincronizza()
         self._store.clear()
         f = filtro.strip().lower()
         for item in self._all_items:
             if f and f not in item["nome"].lower() and f not in item["host"].lower():
                 continue
-            self._store.append([False, item["nome"], item["proto"], item["host"], item["idx"]])
+            self._store.append([item["nome"] in self._scelti, item["nome"], item["proto"], item["host"], item["idx"]])
         self._update_count()
 
     def _update_count(self):
-        n = sum(1 for row in self._store if row[0])
+        self._sincronizza()
+        n = len(self._scelti)   # anche le voci nascoste dal filtro
         if n == 0:
             self._lbl_count.set_markup(
                 f"<small><span foreground='#888'>{t('cluster.sel_none')}</span></small>")
@@ -4473,14 +4628,15 @@ class _SessionPickerDialog(Gtk.Dialog):
                 f"<small><span foreground='#888'>{t('cluster.sel_hint')}</span></small>")
 
     def get_selected(self) -> list[str]:
-        return [row[1] for row in self._store if row[0]]
+        self._sincronizza()
+        return [i["nome"] for i in self._all_items if i["nome"] in self._scelti]
 
     def _load_cluster(self, cname: str):
         cdata = self._saved_clusters.get(cname, {})
         sessions = cdata.get("sessions", [])
+        self._scelti.update(n for n in sessions if n in self._profili)
         for row in self._store:
-            if row[1] in sessions:
-                row[0] = True
+            row[0] = row[1] in self._scelti
         self._update_count()
 
     def _delete_cluster(self, cname: str):

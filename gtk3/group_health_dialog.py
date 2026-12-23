@@ -13,6 +13,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 import config_manager
+import protocols
 from gi.repository import GLib, Gtk
 from translations import t
 
@@ -52,9 +53,13 @@ class GroupHealthDialog(Gtk.Dialog):
                 continue
             proto = dati.get("protocol", "ssh")
             try:
-                port = int(dati.get("port") or 22)
+                port = int(dati.get("port") or 0)
             except (ValueError, TypeError):
-                port = 22
+                port = 0
+            if not port:
+                ftp = str(dati.get("ft_protocol", "")).upper() in ("FTP", "FTPS")
+                predefinita = "21" if ftp else protocols.DEFAULT_PORT.get(proto)
+                port = int(predefinita or 22)
 
             targets.append({
                 "nome": nome,
@@ -106,11 +111,14 @@ class GroupHealthDialog(Gtk.Dialog):
         area.pack_start(self._lbl_status, False, False, 0)
 
         # Bottoni
-        btn_refresh = self.add_button(t("ping_group.refresh"), Gtk.ResponseType.APPLY)
+        # Non è un pulsante di risposta: run() terminerebbe chiudendo il dialogo.
+        btn_refresh = Gtk.Button(label=t("ping_group.refresh"))
         btn_refresh.connect("clicked", lambda _: self._avvia_controllo())
+        self.get_action_area().pack_start(btn_refresh, False, False, 0)
         self.add_button(t("dialog.close"), Gtk.ResponseType.CLOSE)
 
     def _avvia_controllo(self):
+        self._giro = giro = getattr(self, "_giro", 0) + 1
         self._store.clear()
         if not self._targets:
             self._lbl_status.set_text(t("ping_group.no_sessions"))
@@ -140,13 +148,19 @@ class GroupHealthDialog(Gtk.Dialog):
                 txt = f"<span foreground='red'>🔴 {t('ping_group.unreachable', port=port)}</span>"
 
             def _update():
-                if self.get_visible():
+                # Un aggiornamento svuota la tabella: le righe del giro
+                # precedente non esistono più.
+                if self.get_visible() and giro == self._giro:
                     self._store.set_value(it, 3, txt)
             GLib.idle_add(_update)
+
+        def _fine():
+            if self.get_visible() and giro == self._giro:
+                self._lbl_status.set_text(f"✓ {t('ping_group.completed')}")
 
         def _run_all():
             with ThreadPoolExecutor(max_workers=min(12, len(row_iters) or 1)) as ex:
                 list(ex.map(_worker, row_iters))
-            GLib.idle_add(lambda: self._lbl_status.set_text(f"✓ {t('ping_group.completed')}") if self.get_visible() else None)
+            GLib.idle_add(_fine)
 
         threading.Thread(target=_run_all, daemon=True).start()

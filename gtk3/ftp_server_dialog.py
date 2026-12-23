@@ -39,13 +39,32 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 def _calcola_permessi(u: dict) -> str:
+    """Lettere pyftpdlib: ogni casella concede solo ciò che dichiara.
+
+    e/l = entrare ed elencare (servono a qualunque operazione), r = scaricare,
+    a/w = accodare e caricare, d = eliminare, f = rinominare, m = creare cartelle.
+    """
     perms = ""
-    if u.get("perm_read",    True):  perms += "elr"
-    if u.get("perm_write",   False): perms += "adfmw"
+    if u.get("perm_read",    True):  perms += "r"
+    if u.get("perm_write",   False): perms += "aw"
     if u.get("perm_delete",  False): perms += "d"
-    if u.get("perm_rename",  False): perms += "fm"
-    if u.get("perm_mkdir",   False): perms += "mf"
-    return perms or "elr"
+    if u.get("perm_rename",  False): perms += "f"
+    if u.get("perm_mkdir",   False): perms += "m"
+    return "el" + perms
+
+
+def _indirizzo_da_mostrare(bind: str) -> str:
+    """Indirizzo da comunicare a chi si collega."""
+    if bind not in ("", "0.0.0.0", "::"):
+        return f"[{bind}]" if ":" in bind else bind
+    # In ascolto su tutte le interfacce: quella usata verso la rete.
+    # connect() su UDP non invia pacchetti.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +145,7 @@ class _ServerThread(threading.Thread):
             self._server.max_cons = 50
             self._server.max_cons_per_ip = 10
 
-            ip = socket.gethostbyname(socket.gethostname())
+            ip = _indirizzo_da_mostrare(host)
             GLib.idle_add(self._on_avv, f"ftp://{ip}:{port}")
 
             # Polling ogni 0.3s — permette stop pulito
@@ -163,6 +182,8 @@ class FtpServerDialog(Gtk.Dialog):
         self.set_default_size(700, 560)
         self._server_thread: _ServerThread | None = None
         self._utenti: list[dict] = []
+        self._vivo = True
+        self._in_errore = False
         self._init_ui()
         self._aggiorna_utenti()
         self.show_all()
@@ -414,6 +435,11 @@ class FtpServerDialog(Gtk.Dialog):
             self._on_errore(t("ftp.err_tls_files"))
             return
 
+        if self.spin_pasv_min.get_value() > self.spin_pasv_max.get_value():
+            self._on_errore(t("ftp.err_pasv_range"))
+            return
+
+        self._in_errore = False
         config = {
             "porta":    int(self.spin_porta.get_value()),
             "bind":     self.entry_bind.get_text().strip() or "127.0.0.1",
@@ -447,24 +473,38 @@ class FtpServerDialog(Gtk.Dialog):
     # ------------------------------------------------------------------
 
     def _on_avviato(self, url: str):
+        if not self._vivo:
+            return
         self.lbl_stato.set_markup(f'<span foreground="#4ec9b0">{t("ftp.status_active")}</span>')
         self.lbl_url.set_text(url)
         self._log_riga(t("ftp.server_started").format(url=url))
 
     def _on_errore(self, msg: str):
-        self.lbl_stato.set_markup(f'<span foreground="#cc4444">{t("ftp.status_error")}</span>')
+        if not self._vivo:
+            return
+        self._in_errore = True
+        self.lbl_stato.set_markup(
+            f'<span foreground="#cc4444">{t("ftp.status_error")}: '
+            f'{GLib.markup_escape_text(msg)}</span>')
+        self.lbl_stato.set_line_wrap(True)
         self._log_riga(f"ERRORE: {msg}")
         self.btn_avvia.set_sensitive(True)
         self.btn_ferma.set_sensitive(False)
 
     def _on_fermato(self):
-        self.lbl_stato.set_markup(t("ftp.status_idle"))
+        if not self._vivo:
+            return
+        # Dopo un errore il motivo deve restare leggibile.
+        if not self._in_errore:
+            self.lbl_stato.set_markup(t("ftp.status_idle"))
         self.lbl_url.set_text("")
         self._log_riga(t("ftp.status_stopped"))
         self.btn_avvia.set_sensitive(True)
         self.btn_ferma.set_sensitive(False)
 
     def _log_riga(self, msg: str):
+        if not self._vivo:
+            return
         ts  = datetime.now().strftime("%H:%M:%S")
         riga = f"[{ts}] {msg}\n"
         end_it = self._log_buf.get_end_iter()
@@ -480,6 +520,7 @@ class FtpServerDialog(Gtk.Dialog):
     # ------------------------------------------------------------------
 
     def _on_destroy(self, *args):
+        self._vivo = False
         if self._server_thread:
             self._server_thread.ferma()
 
@@ -592,8 +633,8 @@ class _UtenteDialog(Gtk.Dialog):
             parent=self,
             action=Gtk.FileChooserAction.SELECT_FOLDER
         )
-        dlg.add_buttons("_Annulla", Gtk.ResponseType.CANCEL,
-                        "_Seleziona", Gtk.ResponseType.OK)
+        dlg.add_buttons(t("sd.filechooser.cancel"), Gtk.ResponseType.CANCEL,
+                        t("sd.filechooser.select"), Gtk.ResponseType.OK)
         if dlg.run() == Gtk.ResponseType.OK:
             self.entry_cart.set_text(dlg.get_filename())
         dlg.destroy()

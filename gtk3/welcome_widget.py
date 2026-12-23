@@ -119,7 +119,8 @@ class WelcomeWidget(Gtk.Box):
                  "host": profili[n].get("host", ""), "ts": "", "fav": True}
                 for n in preferiti]
         voci += [dict(r, fav=False) for r in recenti if r.get("name") not in preferiti]
-        recenti = voci
+        # Le sessioni eliminate non devono occupare posti (o svuotare l'elenco).
+        recenti = [v for v in voci if v.get("name") in profili]
 
         if not recenti:
             empty = Gtk.Label()
@@ -134,11 +135,7 @@ class WelcomeWidget(Gtk.Box):
         for r in recenti[:10]:
             nome = r.get("name", "")
             proto = r.get("proto", "")
-            host = r.get("host", "")
             ts = r.get("ts", "")
-
-            if nome not in profili:
-                continue
 
             dati = profili[nome]
             proto_label = protocols.PROTO_LABEL.get(proto, proto.upper() if proto else "")
@@ -152,7 +149,7 @@ class WelcomeWidget(Gtk.Box):
             row_box.set_margin_end(6)
 
             proto_lbl = Gtk.Label()
-            proto_lbl.set_markup(f"<span foreground='{proto_color}'><b>[{proto_label}]</b></span>")
+            proto_lbl.set_markup(f"<span foreground='{proto_color}'><b>[{GLib.markup_escape_text(proto_label)}]</b></span>")
             proto_lbl.set_width_chars(8)
             proto_lbl.set_xalign(0.0)
             row_box.pack_start(proto_lbl, False, False, 0)

@@ -11,6 +11,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
 from plugins.plugin_base import ProtocolPlugin, PluginInfo
+from session_command import host_uri
 
 
 def _row(grid, row, label_text, widget):
@@ -39,12 +40,13 @@ class SpicePlugin(ProtocolPlugin):
 
     def build_command(self, profilo: dict) -> tuple[Optional[str], str]:
         host = profilo.get("host", "").strip()
-        port = profilo.get("port", "5901").strip()
+        port = str(profilo.get("port") or self.default_port).strip()
         tls = profilo.get("spice_tls", False)
 
         if not host:
             return None, "none"
 
+        host = host_uri(host)
         uri = f"spice://{host}:{port}"
         if tls:
             uri = f"spice+tls://{host}:{port}"

@@ -185,7 +185,7 @@ class QuickSwitcherDialog(Gtk.Dialog):
         # Colonna Dettaglio host/user
         col_detail = Gtk.TreeViewColumn()
         cell_detail = Gtk.CellRendererText()
-        cell_detail.set_property("foreground", "#666666")
+        cell_detail.set_property("foreground", "#888888")
         col_detail.pack_start(cell_detail, True)
         col_detail.add_attribute(cell_detail, "text", 3)
         self._tree.append_column(col_detail)
@@ -209,6 +209,7 @@ class QuickSwitcherDialog(Gtk.Dialog):
         query = query.strip().lower()
         terms = query.split()
 
+        self._query = query
         self._store.clear()
         matches = []
         for item in self._items:
@@ -283,6 +284,10 @@ class QuickSwitcherDialog(Gtk.Dialog):
             return True
 
         elif kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            # "search-changed" arriva con un ritardo: chi digita e preme subito
+            # Invio aprirebbe la voce selezionata prima della ricerca.
+            if self._entry.get_text().strip().lower() != self._query:
+                self._filtra(self._entry.get_text())
             self._attiva_selezionato()
             return True
 

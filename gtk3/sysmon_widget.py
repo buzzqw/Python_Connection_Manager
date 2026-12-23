@@ -156,6 +156,7 @@ class SysMonitorWidget(Gtk.Box):
         self._profilo  = profilo
         self._ssh      = None
         self._attivo   = False
+        self._chiuso   = False
         self._prev     = {}
         self._timer_id = None
 
@@ -175,7 +176,7 @@ class SysMonitorWidget(Gtk.Box):
         host = self._profilo.get("host", "?")
 
         hdr = Gtk.Label()
-        hdr.set_markup(f"<b>Monitor: {host}</b>")
+        hdr.set_markup(f"<b>Monitor: {GLib.markup_escape_text(str(host))}</b>")
         hdr.set_xalign(0.0)
         hdr.set_margin_start(8)
         hdr.set_margin_top(6)
@@ -254,23 +255,18 @@ class SysMonitorWidget(Gtk.Box):
 
     def _connetti(self):
         try:
+            from session_command import load_known_hosts, ssh_connect_kwargs
             host = self._profilo.get("host", "")
-            port = int(self._profilo.get("port", 22))
-            user = self._profilo.get("user", "")
-            pwd  = self._profilo.get("password", "")
-            pkey = self._profilo.get("private_key", "")
 
-            self._ssh = paramiko.SSHClient()
-            self._ssh.load_system_host_keys()
-            self._ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
+            ssh = paramiko.SSHClient()
+            load_known_hosts(ssh)
+            ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
 
-            kw = {"hostname": host, "port": port, "username": user, "timeout": 10}
-            if pkey and os.path.isfile(pkey):
-                kw["key_filename"] = pkey
-            elif pwd:
-                kw["password"] = pwd
-
-            self._ssh.connect(**kw)
+            ssh.connect(**ssh_connect_kwargs(self._profilo))
+            if self._chiuso:   # scheda chiusa mentre connettevamo
+                ssh.close()
+                return
+            self._ssh = ssh
             self._attivo = True
             GLib.idle_add(self._set_status, f"✔ Connesso a {host}")
             GLib.idle_add(self._poll)
@@ -384,6 +380,7 @@ class SysMonitorWidget(Gtk.Box):
     # ------------------------------------------------------------------
 
     def _ferma(self):
+        self._chiuso = True
         self._attivo = False
         if self._timer_id:
             GLib.source_remove(self._timer_id)

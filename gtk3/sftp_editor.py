@@ -12,6 +12,7 @@ Modalità automatica:
 import hashlib
 import io
 import os
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -150,8 +151,14 @@ class SftpEditorWidget(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._sftp        = sftp
         self._remote_path = remote_path
+        self._chiuso      = False
         self._modified    = False
+        self._encoding    = "utf-8"
         self._tmp_path    = None   # solo in modalità editor esterno
+        self._hash_remoto = b""    # contenuto del file temporaneo già sul server
+        self._stat_visto  = None
+        self._caricando   = False
+        self._timer_modifiche = 0
         self._ext_editor  = _get_configured_editor()
 
         self._build_ui()
@@ -216,6 +223,9 @@ class SftpEditorWidget(Gtk.Box):
             self.pack_start(self._info_area, True, True, 0)
         else:
             self._view, self._buf = _make_view()
+            # Modificabile solo a caricamento riuscito: salvare un buffer mai
+            # riempito svuoterebbe il file sul server.
+            self._view.set_editable(False)
             _set_language(self._buf, self._remote_path)
             self._buf.connect("changed", self._on_changed)
 
@@ -250,7 +260,15 @@ class SftpEditorWidget(Gtk.Box):
     def _load_to_buf(self):
         buf_io = io.BytesIO()
         self._sftp.getfo(self._remote_path, buf_io)
-        content = buf_io.getvalue().decode("utf-8", errors="replace")
+        raw = buf_io.getvalue()
+        if b"\0" in raw:
+            raise ValueError("è un file binario, non modificabile come testo")
+        # Mai errors="replace": al salvataggio i caratteri sostituiti
+        # finirebbero nel file. latin-1 riproduce qualunque byte com'era.
+        try:
+            content, self._encoding = raw.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            content, self._encoding = raw.decode("latin-1"), "latin-1"
         GLib.idle_add(self._set_content_buf, content)
 
     def _load_to_temp(self):
@@ -265,6 +283,7 @@ class SftpEditorWidget(Gtk.Box):
         os.close(fd)
         self._sftp.get(self._remote_path, tmp)
         self._tmp_path = tmp
+        self._hash_remoto = _file_hash(tmp)
         GLib.idle_add(self._after_download)
 
     def _after_download(self):
@@ -275,6 +294,8 @@ class SftpEditorWidget(Gtk.Box):
         )
         self._btn_reopen.set_sensitive(True)
         self._set_status(f"✔ Pronto — {self._remote_path}")
+        if not self._timer_modifiche:
+            self._timer_modifiche = GLib.timeout_add_seconds(1, self._controlla_modifiche)
         self._open_ext_editor()
 
     # ------------------------------------------------------------------
@@ -284,8 +305,7 @@ class SftpEditorWidget(Gtk.Box):
     def _open_ext_editor(self):
         if not self._tmp_path:
             return
-        hash_before = _file_hash(self._tmp_path)
-        cmd_parts = self._ext_editor.split()
+        cmd_parts = shlex.split(self._ext_editor)
         binary = os.path.basename(cmd_parts[0])
         # Aggiungi --wait per editor come VS Code o Sublime che altrimenti ritornano subito
         if binary in ("code", "codium", "subl", "sublime_text") and "--wait" not in cmd_parts and "-w" not in cmd_parts:
@@ -294,7 +314,7 @@ class SftpEditorWidget(Gtk.Box):
             cmd = cmd_parts + [self._tmp_path]
         try:
             proc = subprocess.Popen(cmd)
-        except FileNotFoundError:
+        except OSError:
             GLib.idle_add(self._set_status,
                           f"✖ Editor non trovato: {self._ext_editor}")
             return
@@ -302,16 +322,34 @@ class SftpEditorWidget(Gtk.Box):
         GLib.idle_add(self._set_status,
                       f"✎ {os.path.basename(self._ext_editor.split()[0])} aperto…")
 
-        def _watch():
-            proc.wait()
-            hash_after = _file_hash(self._tmp_path)
-            if hash_after and hash_after != hash_before:
-                GLib.idle_add(self._set_status, "⬆ Caricamento modifiche…")
-                self._upload_from_temp()
-            else:
-                GLib.idle_add(self._set_status, "✔ Nessuna modifica")
+        # Evita processi zombie; le modifiche le rileva _controlla_modifiche().
+        threading.Thread(target=proc.wait, daemon=True).start()
 
-        threading.Thread(target=_watch, daemon=True).start()
+    def _controlla_modifiche(self) -> bool:
+        """Carica il file ogni volta che l'editor lo salva.
+
+        Aspettare la fine del processo non basta: gedit, kate, mousepad e
+        simili, se già aperti, passano il file all'istanza esistente ed escono
+        subito, e le modifiche non arriverebbero mai sul server."""
+        if self._chiuso:
+            self._timer_modifiche = 0
+            return False
+        if self._caricando or not self._tmp_path:
+            return True
+        try:
+            st = os.stat(self._tmp_path)
+        except OSError:        # salvataggio via rename in corso
+            return True
+        visto = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if visto != self._stat_visto:
+            self._stat_visto = visto     # ricontrolla quando è stabile
+            return True
+        nuovo = _file_hash(self._tmp_path)
+        if nuovo and nuovo != self._hash_remoto:
+            self._caricando = True
+            self._set_status("⬆ Caricamento modifiche…")
+            threading.Thread(target=self._upload_from_temp, args=(nuovo,), daemon=True).start()
+        return True
 
     def _on_reopen(self, _btn=None):
         if self._tmp_path and os.path.exists(self._tmp_path):
@@ -326,12 +364,34 @@ class SftpEditorWidget(Gtk.Box):
         except Exception as e:
             GLib.idle_add(self._set_status, f"✖ {e}")
 
-    def _upload_from_temp(self):
+    def _upload_from_temp(self, hash_locale: bytes):
         try:
             self._sftp.put(self._tmp_path, self._remote_path)
+            self._hash_remoto = hash_locale
             GLib.idle_add(self._set_status, f"✔ Salvato: {self._remote_path}")
         except Exception as e:
+            # Non riprovare ogni secondo: si ritenta al prossimo salvataggio.
             GLib.idle_add(self._set_status, f"✖ Errore upload: {e}")
+            GLib.idle_add(self._attendi_nuovo_salvataggio)
+            return
+        self._caricando = False
+
+    def _attendi_nuovo_salvataggio(self):
+        fallito = self._stat_visto
+
+        def _riarma():
+            if self._chiuso:
+                return False
+            try:
+                st = os.stat(self._tmp_path)
+            except (OSError, TypeError):
+                return True
+            if (st.st_mtime_ns, st.st_size, st.st_ino) == fallito:
+                return True
+            self._caricando = False
+            return False
+
+        GLib.timeout_add_seconds(1, _riarma)
 
     # ------------------------------------------------------------------
     # Modalità built-in: salvataggio
@@ -342,6 +402,7 @@ class SftpEditorWidget(Gtk.Box):
         self._buf.set_text(text)
         self._buf.handler_unblock_by_func(self._on_changed)
         self._modified = False
+        self._view.set_editable(True)
         self._btn_save.set_sensitive(False)
         self._set_status(f"✔ {self._remote_path}")
 
@@ -349,25 +410,42 @@ class SftpEditorWidget(Gtk.Box):
         if not self._sftp:
             return
         start, end = self._buf.get_bounds()
-        text = self._buf.get_text(start, end, False)
+        text = self._buf.get_text(start, end, True)
+        self._modified = False   # le modifiche fatte da qui in poi contano
         self._btn_save.set_sensitive(False)
         self._set_status("Salvataggio…")
         threading.Thread(target=self._save_remote, args=(text,), daemon=True).start()
 
     def _save_remote(self, text: str):
         try:
-            self._sftp.putfo(io.BytesIO(text.encode("utf-8")), self._remote_path)
+            try:
+                raw = text.encode(self._encoding)
+            except UnicodeEncodeError:
+                raw = text.encode("utf-8")   # aggiunto un carattere non latin-1
+                self._encoding = "utf-8"
+            self._sftp.putfo(io.BytesIO(raw), self._remote_path)
             GLib.idle_add(self._set_status, f"✔ Salvato: {self._remote_path}")
-            self._modified = False
         except Exception as e:
-            GLib.idle_add(self._set_status, f"✖ Errore salvataggio: {e}")
-            GLib.idle_add(self._btn_save.set_sensitive, True)
+            GLib.idle_add(self._salvataggio_fallito, str(e))
+
+    def _salvataggio_fallito(self, msg: str):
+        self._modified = True
+        self._btn_save.set_sensitive(True)
+        self._set_status(f"✖ Errore salvataggio: {msg}")
+
+    def ha_modifiche(self) -> bool:
+        """True se chiudere la scheda perderebbe testo non ancora sul server."""
+        if self._ext_editor:
+            return bool(self._tmp_path) and _file_hash(self._tmp_path) not in (
+                b"", self._hash_remoto)
+        return self._modified
 
     # ------------------------------------------------------------------
     # Cleanup
     # ------------------------------------------------------------------
 
     def _cleanup_tmp(self):
+        self._chiuso = True
         if self._tmp_path:
             try:
                 os.unlink(self._tmp_path)

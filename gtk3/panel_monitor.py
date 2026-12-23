@@ -198,6 +198,12 @@ class _SysOverview(Gtk.Box):
         self._prev_idle  = 0
         self._mem_total  = 0
 
+    def azzera(self):
+        self._prev_total = self._prev_idle = 0
+        for bar in (self._cpu_bar, self._ram_bar):
+            bar.set_fraction(0.0)
+            bar.set_text("—")
+
     def aggiorna_win_cpu(self, pct: float):
         """Aggiorna CPU con percentuale diretta (Windows — non usa delta /proc/stat)."""
         frac = max(0.0, min(1.0, pct / 100.0))
@@ -394,7 +400,7 @@ class _DiskSection(Gtk.Box):
             top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
 
             lbl_mount = Gtk.Label(xalign=0.0)
-            lbl_mount.set_markup(f"<b>{mount}</b>")
+            lbl_mount.set_markup(f"<b>{GLib.markup_escape_text(mount)}</b>")
             lbl_mount.set_ellipsize(Pango.EllipsizeMode.END)
 
             lbl_dev = Gtk.Label(label=device, xalign=0.0)
@@ -404,7 +410,8 @@ class _DiskSection(Gtk.Box):
 
             lbl_info = Gtk.Label(xalign=1.0)
             lbl_info.set_markup(
-                f"{used}/{size} <span foreground='gray'>{avail} free</span>"
+                GLib.markup_escape_text(f"{used}/{size} ")
+                + f"<span foreground='gray'>{GLib.markup_escape_text(avail)} free</span>"
             )
 
             top.pack_start(lbl_mount, False, False, 0)
@@ -558,6 +565,11 @@ class _DualSpark(Gtk.DrawingArea):
         self._tx   = collections.deque(maxlen=self.MAX)
         self.connect("draw", self._draw)
 
+    def azzera(self):
+        self._rx.clear()
+        self._tx.clear()
+        self.queue_draw()
+
     def push(self, rx: float, tx: float):
         self._rx.append(max(0.0, min(1.0, rx)))
         self._tx.append(max(0.0, min(1.0, tx)))
@@ -653,6 +665,15 @@ class _NetSection(Gtk.Box):
         self._prev: dict[str, tuple[int, int]] = {}
         self._max_speed = 1.0
         self._known_ifaces: list[str] = []
+
+    def azzera(self):
+        self._prev.clear()
+        self._known_ifaces.clear()
+        self._max_speed = 1.0
+        self._iface_combo.remove_all()
+        self._rx_lbl.set_markup("<b>— —</b>")
+        self._tx_lbl.set_markup("<b>— —</b>")
+        self._spark.azzera()
 
     def aggiorna(self, lines: list[str], dt: float):
         if dt <= 0:
@@ -795,8 +816,11 @@ class InfoPanelWidget(Gtk.Box):
         self._ferma()
         self._profilo = profilo
 
-        # Evita di mostrare i dati GPU del server precedente
+        # Evita di mostrare (e usare come base per le differenze) i dati del
+        # server precedente.
         self._gpu.hide()
+        self._sys.azzera()
+        self._net.azzera()
 
         self._sys.set_visible(show_sys)
         self._procs.set_visible(show_procs)
@@ -809,7 +833,10 @@ class InfoPanelWidget(Gtk.Box):
 
         self.show()
 
-        if any_monitor and PARAMIKO_OK:
+        if PARAMIKO_OK:
+            # Da impostare prima del thread: _connetti() lo ricontrolla dopo la
+            # connessione per capire se nel frattempo è stato fermato.
+            self._attivo = True
             threading.Thread(target=self._connetti, daemon=True).start()
 
     def nascondi(self):
@@ -893,39 +920,22 @@ class InfoPanelWidget(Gtk.Box):
             proto = p.get("protocol", "ssh")
             host  = p.get("host", "")
             # VNC e RDP usano mon_ssh_port (OpenSSH sul loro host), non la porta di sessione
-            if proto in ("rdp", "vnc"):
-                port = int(p.get("mon_ssh_port", 22))
-            else:
-                port = int(p.get("port", 22))
-            user = p.get("user", "")
-            pwd  = p.get("password", "")
-            pkey = p.get("private_key", "")
+            port = p.get("mon_ssh_port") or 22 if proto in ("rdp", "vnc") else None
+            from session_command import load_known_hosts, ssh_connect_kwargs
 
             ssh = paramiko.SSHClient()
-            ssh.load_system_host_keys()
+            load_known_hosts(ssh)
             ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
 
-            kw = {"hostname": host, "port": port, "username": user, "timeout": 10}
-            if pkey and os.path.isfile(pkey):
-                kw["key_filename"] = pkey
-            elif pwd:
-                kw["password"] = pwd
+            ssh.connect(**ssh_connect_kwargs(p, port=port))
 
-            ssh.connect(**kw)
-
-            # Se nel frattempo il profilo è cambiato (tab switch rapido), abbandona
-            if self._profilo is not p:
-                ssh.close()
-                return
-
-            # Se il monitor è stato fermato/chiuso mentre connettevamo,
-            # chiudi subito: evita un canale orfano su un transport chiuso.
+            # Se nel frattempo la scheda è cambiata o il monitor è stato
+            # fermato, chiudi subito: evita una connessione orfana.
             if not self._attivo or self._profilo is not p:
                 ssh.close()
                 return
 
             self._ssh        = ssh
-            self._attivo     = True
             self._is_windows = (proto == "rdp")
             GLib.idle_add(self._set_status, f"✔ {host}")
 
@@ -945,15 +955,11 @@ class InfoPanelWidget(Gtk.Box):
                 # TCP aggiuntivo, nessun problema di known_hosts)
                 GLib.idle_add(self._crea_log_widget_con_ssh, p, ssh)
 
-        except paramiko.ssh_exception.SSHException as e:
-            msg = str(e)
-            if "not found in known_hosts" in msg or "Unknown server" in msg.lower():
-                GLib.idle_add(self._set_status,
-                              f"Chiave di {p.get('host','?')} non in known_hosts")
-            else:
-                GLib.idle_add(self._set_status, f"✖ {e}")
         except Exception as e:
-            GLib.idle_add(self._set_status, f"✖ {e}")
+            msg = str(e)
+            if "not found in known_hosts" in msg or "unknown server" in msg.lower():
+                msg = f"Chiave di {p.get('host','?')} non in known_hosts"
+            GLib.idle_add(self._segnala_disconnesso, p, f"✖ {msg}")
 
     # ------------------------------------------------------------------
     # Lettura output del loop
@@ -1006,10 +1012,21 @@ class InfoPanelWidget(Gtk.Box):
                     elif cur is not None and line:
                         sections[cur].append(line)
 
-            except Exception:
-                if not self._attivo:
-                    break
-                time.sleep(1)
+            except TimeoutError:   # recv() senza dati: ricontrolla lo stato
+                continue
+            except Exception as e:
+                _get_log(__name__).debug("Lettura monitor interrotta: %s", e)
+                break
+
+        GLib.idle_add(self._segnala_disconnesso, profilo_at_start,
+                      f"✖ {t('mon.disconnected')}")
+
+    def _segnala_disconnesso(self, profilo, msg: str):
+        """Connessione fallita o caduta: riselezionare la scheda riprova."""
+        if self._profilo is not profilo or not self._attivo:
+            return
+        self._attivo = False
+        self._set_status(msg)
 
     def _dispatch(self, sec: dict, dt: float):
         """Aggiorna le sezioni UI con i dati del tick. Chiamato sul thread GTK."""

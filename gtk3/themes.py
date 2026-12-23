@@ -193,8 +193,11 @@ button:active {
     padding: 8px;
 }
 
-/* Pulsante connetti evidenziato */
-.connect-button {
+/* Azione principale. I temi disegnano i pulsanti con background-image, che
+   copre background-color; e "label" qui sopra è scuro, illeggibile sul blu. */
+.connect-button,
+button.suggested-action {
+    background-image: none;
     background-color: #0078d4;
     color: #ffffff;
     font-weight: bold;
@@ -202,8 +205,24 @@ button:active {
     border-radius: 4px;
     padding: 5px 16px;
 }
-.connect-button:hover {
+.connect-button:hover,
+button.suggested-action:hover {
     background-color: #006cbf;
+}
+.connect-button label, .connect-button image,
+button.suggested-action label, button.suggested-action image {
+    color: #ffffff;
+}
+.connect-button:disabled,
+button.suggested-action:disabled {
+    background-color: #9dbdd6;
+}
+button.destructive-action {
+    background-image: none;
+    background-color: #c62828;
+}
+button.destructive-action label {
+    color: #ffffff;
 }
 
 /* Barra inferiore: statusbar + pulsante chiudi */
@@ -282,6 +301,7 @@ window, dialog {
 }
 
 headerbar {
+    background-image: none;
     background-color: #333333;
     color: #e0e0e0;
     border-bottom: 1px solid #555;
@@ -340,12 +360,43 @@ statusbar {
 }
 
 button {
+    background-image: none;
     background-color: #3a3a3a;
     color: #e0e0e0;
     border: 1px solid #555;
+    text-shadow: none;
 }
 button:hover {
+    background-image: none;
     background-color: #4a4a4a;
+}
+button:active, button:checked {
+    background-image: none;
+    background-color: #555555;
+}
+button image, checkbutton, radiobutton, expander, combobox arrow {
+    color: #e0e0e0;
+}
+button:disabled label, button:disabled image, label:disabled {
+    color: #888888;
+}
+textview text, list, list row {
+    background-color: #2a2a2a;
+    color: #e0e0e0;
+}
+treeview header button, treeview header button label {
+    background-color: #333333;
+    color: #e0e0e0;
+}
+notebook, notebook > stack, notebook > header, menu, .context-menu {
+    background-color: #2a2a2a;
+    border-color: #444444;
+}
+menu menuitem, menu menuitem label {
+    color: #e0e0e0;
+}
+menu menuitem:hover {
+    background-color: #4e7abc;
 }
 
 .session-sidebar {

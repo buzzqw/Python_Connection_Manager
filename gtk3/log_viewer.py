@@ -396,23 +396,14 @@ class LogViewerWidget(Gtk.Box):
 
     def _connetti(self):
         try:
+            from session_command import load_known_hosts, ssh_connect_kwargs
             host = self._profilo.get("host", "")
-            port = int(self._profilo.get("port", 22))
-            user = self._profilo.get("user", "")
-            pwd  = self._profilo.get("password", "")
-            pkey = self._profilo.get("private_key", "")
 
             ssh = paramiko.SSHClient()
-            ssh.load_system_host_keys()
+            load_known_hosts(ssh)
             ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
 
-            kw = {"hostname": host, "port": port, "username": user, "timeout": 10}
-            if pkey and os.path.isfile(pkey):
-                kw["key_filename"] = pkey
-            elif pwd:
-                kw["password"] = pwd
-
-            ssh.connect(**kw)
+            ssh.connect(**ssh_connect_kwargs(self._profilo))
             if self._stopped:          # widget distrutto mentre connettevamo
                 ssh.close()
                 return

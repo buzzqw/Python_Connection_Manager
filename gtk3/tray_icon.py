@@ -43,7 +43,9 @@ def session_menu_entries(profiles: dict, recent_names, max_recent: int = 8,
             visti.add(nome)
 
     voci = [("session", n) for n in recenti[:max_recent]]
-    restanti = [n for n in sorted(validi) if n not in visti]
+    # I recenti oltre max_recent restano raggiungibili tra le altre.
+    mostrati = set(recenti[:max_recent])
+    restanti = [n for n in sorted(validi) if n not in mostrati]
 
     # max_total conta le sessioni mostrate, non i separatori.
     posti = max(0, max_total - len(voci))

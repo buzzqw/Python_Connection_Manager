@@ -88,9 +88,9 @@ class ClusterDialog(Gtk.Dialog):
 
     def _build_session_page(self, item: tuple, box: Gtk.Box):
         nome, dati = item
-        user = str(dati.get("user", ""))
-        port = str(dati.get("port", ""))
-        proto = dati.get("protocol", "")
+        user = GLib.markup_escape_text(str(dati.get("user", "")))
+        port = GLib.markup_escape_text(str(dati.get("port", "")))
+        proto = GLib.markup_escape_text(str(dati.get("protocol", "")))
 
         info = Gtk.Label()
         info.set_markup(

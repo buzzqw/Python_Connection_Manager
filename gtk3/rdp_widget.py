@@ -31,6 +31,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, GLib, GObject
 
 from translations import t
+from session_command import host_uri
 from pcm_logging import get_logger as _get_log
 
 
@@ -118,13 +119,13 @@ def build_rdp_args(p: dict, client: str, exe: str | None = None,
         if user:   args.append(f"-u{user}")
         if domain: args.append(f"-d{domain}")
         if clips:  args.append("-rclipboard:PRIMARYCLIPBOARD")
-        args.append(f"{host}:{port}")
+        args.append(f"{host_uri(host)}:{port}")
         return args
 
     # xfreerdp / xfreerdp3
     ver = freerdp_ver if freerdp_ver is not None else _freerdp_major_version(exe)
     cert_flag = "/cert:tofu" if ver >= 3 else "/cert-tofu"
-    args = [exe, f"/v:{host}:{port}", cert_flag]
+    args = [exe, f"/v:{host_uri(host)}:{port}", cert_flag]
     if embed_xid:
         args.append(f"/parent-window:{embed_xid}")
     if window_size:

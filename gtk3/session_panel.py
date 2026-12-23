@@ -11,6 +11,7 @@ Segnali emessi:
   - 'duplica'    (nome: str)
 """
 
+import functools
 import os
 import threading
 import time
@@ -27,6 +28,7 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ICONS = os.path.join(_HERE, "icons")
 
 
+@functools.lru_cache(maxsize=64)
 def _load_pixbuf(filename: str, size: int = 16) -> GdkPixbuf.Pixbuf | None:
     path = os.path.join(_ICONS, filename)
     if not os.path.isfile(path):
@@ -80,12 +82,16 @@ class SessionPanel(Gtk.Box):
         self._reach: dict = {}          # nome -> bool (raggiungibilita' host:porta)
         self._reach_enabled = bool(
             config_manager.load_settings().get("general", {}).get("sidebar_status", True))
+        self._chiusi: set = set()       # gruppi richiusi dall'utente
+        self._in_ricostruzione = False
+        self._reach_stop = False
         self._init_ui()
+        self._tree.connect("row-collapsed", self._on_gruppo_aperto_chiuso, True)
+        self._tree.connect("row-expanded", self._on_gruppo_aperto_chiuso, False)
+        self.connect("destroy", lambda *_: setattr(self, "_reach_stop", True))
         self.aggiorna()
         if self._reach_enabled:
-            self._reach_stop = False
             threading.Thread(target=self._reach_loop, daemon=True).start()
-            self.connect("destroy", lambda *_: setattr(self, "_reach_stop", True))
 
     # ------------------------------------------------------------------
     # UI
@@ -224,24 +230,38 @@ class SessionPanel(Gtk.Box):
         self._open_sessions = open_sessions
         self._ricostruisci(self._search.get_text())
 
+    def _on_gruppo_aperto_chiuso(self, _tree, it, _path, chiuso: bool):
+        # Le ricerche aprono tutti i gruppi: contano solo le scelte dell'utente.
+        if self._in_ricostruzione or self._search.get_text().strip():
+            return
+        chiave = self._store.get_value(it, 2)
+        if chiuso:
+            self._chiusi.add(chiave)
+        else:
+            self._chiusi.discard(chiave)
+
+    def _chiave_riga(self, path) -> tuple:
+        """Identifica una riga tra due ricostruzioni: la stessa sessione puo'
+        comparire anche nei preferiti e nei recenti."""
+        riga = self._store[path]
+        padre = riga.parent
+        return (padre[2] if padre is not None else None, riga[2], riga[3])
+
     def _ricostruisci(self, filtro: str = ""):
+        if self._reach_stop:
+            return      # pannello distrutto: aggiornamento rimasto in coda
+        self._in_ricostruzione = True
+        try:
+            self._ricostruisci_modello(filtro)
+        finally:
+            self._in_ricostruzione = False
+
+    def _ricostruisci_modello(self, filtro: str):
         adj = self._scroll.get_vadjustment()
         saved_scroll = adj.get_value()
-
-        # Ricorda i gruppi chiusi dall'utente: expand_all() li riaprirebbe
-        chiusi = set()
-        it = self._store.get_iter_first()
-        def _raccogli(it):
-            while it:
-                if self._store.get_value(it, 3):
-                    pth = self._store.get_path(it)
-                    if not self._tree.row_expanded(pth):
-                        chiusi.add(self._store.get_value(it, 2))
-                    ch = self._store.iter_children(it)
-                    if ch:
-                        _raccogli(ch)
-                it = self._store.iter_next(it)
-        _raccogli(it)
+        chiusi = self._chiusi
+        sel = self._tree.get_selection()
+        selezionate = {self._chiave_riga(p) for p in sel.get_selected_rows()[1]}
 
         self._store.clear()
         filtro = filtro.strip().lower()
@@ -377,6 +397,13 @@ class SessionPanel(Gtk.Box):
                     it = self._store.iter_next(it)
             _richiudi(self._store.get_iter_first())
 
+        if selezionate:
+            def _riseleziona(_model, path, it):
+                if self._chiave_riga(path) in selezionate:
+                    sel.select_iter(it)
+                return False
+            self._store.foreach(_riseleziona)
+
         if saved_scroll > 0:
             GLib.idle_add(adj.set_value, saved_scroll)
 
@@ -483,7 +510,7 @@ class SessionPanel(Gtk.Box):
 
     def _reach_targets(self) -> dict:
         targets = {}
-        for nome, d in self._profili.items():
+        for nome, d in list(self._profili.items()):
             if not isinstance(d, dict):
                 continue
             host = str(d.get("host", "") or "").strip()

@@ -10,6 +10,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
 import config_manager
+from translations import t
 
 
 def load_snippets() -> list:
@@ -29,9 +30,9 @@ def save_snippets(snippets: list):
 class _SnippetEditDialog(Gtk.Dialog):
 
     def __init__(self, parent, snippet=None):
-        title = "Nuovo snippet" if snippet is None else "Modifica snippet"
+        title = t("snip.new") if snippet is None else t("snip.edit_title")
         super().__init__(title=title, transient_for=parent, modal=True)
-        self.add_buttons("_Annulla", Gtk.ResponseType.CANCEL,
+        self.add_buttons(t("sd.cancel"), Gtk.ResponseType.CANCEL,
                          "_OK",      Gtk.ResponseType.OK)
         self.set_default_size(500, 200)
 
@@ -46,7 +47,7 @@ class _SnippetEditDialog(Gtk.Dialog):
 
         self._e_nome = Gtk.Entry(); self._e_nome.set_hexpand(True)
         self._e_cat  = Gtk.Entry()
-        self._e_cat.set_placeholder_text("es. SSH, Monitoraggio, Admin…")
+        self._e_cat.set_placeholder_text(t("snip.category_ph"))
         self._e_cmd  = Gtk.Entry(); self._e_cmd.set_hexpand(True)
 
         if snippet:
@@ -54,9 +55,9 @@ class _SnippetEditDialog(Gtk.Dialog):
             self._e_cat.set_text(snippet.get("categoria", ""))
             self._e_cmd.set_text(snippet.get("cmd", ""))
 
-        grid.attach(_lbl("Nome:"),      0, 0, 1, 1); grid.attach(self._e_nome, 1, 0, 1, 1)
-        grid.attach(_lbl("Categoria:"), 0, 1, 1, 1); grid.attach(self._e_cat,  1, 1, 1, 1)
-        grid.attach(_lbl("Comando:"),   0, 2, 1, 1); grid.attach(self._e_cmd,  1, 2, 1, 1)
+        grid.attach(_lbl(t("snip.name") + ":"),      0, 0, 1, 1); grid.attach(self._e_nome, 1, 0, 1, 1)
+        grid.attach(_lbl(t("snip.category") + ":"), 0, 1, 1, 1); grid.attach(self._e_cat,  1, 1, 1, 1)
+        grid.attach(_lbl(t("snip.command") + ":"),   0, 2, 1, 1); grid.attach(self._e_cmd,  1, 2, 1, 1)
 
         self.get_content_area().add(grid)
         grid.show_all()
@@ -83,8 +84,8 @@ class SnippetsDialog(Gtk.Dialog):
     """
 
     def __init__(self, parent, on_invia=None):
-        super().__init__(title="Libreria snippet", transient_for=parent, modal=True)
-        self.add_button("_Chiudi", Gtk.ResponseType.CLOSE)
+        super().__init__(title=t("snip.title"), transient_for=parent, modal=True)
+        self.add_button(t("dialog.close"), Gtk.ResponseType.CLOSE)
         self.set_default_size(640, 420)
         self._on_invia   = on_invia
         self._snippets   = load_snippets()
@@ -98,14 +99,14 @@ class SnippetsDialog(Gtk.Dialog):
         tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         tb.set_margin_start(8); tb.set_margin_top(8); tb.set_margin_bottom(4)
 
-        btn_add  = Gtk.Button(label="+ Aggiungi")
-        btn_edit = Gtk.Button(label="✎ Modifica")
-        btn_del  = Gtk.Button(label="✕ Elimina")
+        btn_add  = Gtk.Button(label="+ " + t("snip.add"))
+        btn_edit = Gtk.Button(label="✎ " + t("snip.edit"))
+        btn_del  = Gtk.Button(label="✕ " + t("snip.delete"))
         btn_add.connect("clicked",  self._on_add)
         btn_edit.connect("clicked", self._on_edit)
         btn_del.connect("clicked",  self._on_delete)
 
-        self._btn_invia = Gtk.Button(label="▶ Invia al terminale")
+        self._btn_invia = Gtk.Button(label="▶ " + t("snip.send"))
         self._btn_invia.set_sensitive(False)
         if self._on_invia:
             self._btn_invia.connect("clicked", self._esegui_invia)
@@ -125,7 +126,7 @@ class SnippetsDialog(Gtk.Dialog):
         self._view  = Gtk.TreeView(model=self._store)
         self._view.set_headers_visible(True)
 
-        for i, (h, expand) in enumerate([("Categoria", False), ("Nome", False), ("Comando", True)]):
+        for i, (h, expand) in enumerate([(t("snip.category"), False), (t("snip.name"), False), (t("snip.command"), True)]):
             cell = Gtk.CellRendererText()
             col  = Gtk.TreeViewColumn(h, cell, text=i)
             col.set_resizable(True)
@@ -182,6 +183,8 @@ class SnippetsDialog(Gtk.Dialog):
         dlg = _SnippetEditDialog(parent=self, snippet=snippet)
         if dlg.run() == Gtk.ResponseType.OK:
             nuovo = dlg.get_snippet()
+            if not (nuovo["nome"] or nuovo["cmd"]):
+                nuovo = snippet
             for i, s in enumerate(self._snippets):
                 if s.get("nome") == snippet["nome"] and s.get("cmd") == snippet["cmd"]:
                     self._snippets[i] = nuovo

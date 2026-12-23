@@ -25,16 +25,20 @@ class _Pannello:
         self._channel = _Canale(chunks)
         self._last_tick = 8.0
 
-    def _dispatch(self, _sections, _dt):
-        pass
+        self.dts = []
+
+    def _dispatch(self, _sections, dt):
+        self.dts.append(dt)
+
+    def _segnala_disconnesso(self, _profilo, _msg):
+        self._attivo = False
 
 
 def test_dt_è_intervallo_tra_sample_non_tempo_di_comando(monkeypatch):
     """Il loop remoto fa sleep dopo ===END: dt deve essere ~2s, non ~0s."""
-    dts = []
     monkeypatch.setattr(
         panel_monitor.GLib, "idle_add",
-        lambda fn, *args: dts.append(args[1]) or False,
+        lambda fn, *args: fn(*args) or False,
     )
     clock = iter([10.0, 12.0, 14.0])
     monkeypatch.setattr(panel_monitor, "time",
@@ -48,6 +52,7 @@ def test_dt_è_intervallo_tra_sample_non_tempo_di_comando(monkeypatch):
     ])
     profilo = pannello._profilo
     pannello._leggi_loop(profilo)
+    dts = pannello.dts
 
     assert len(dts) == 3
     assert all(dt == 2.0 for dt in dts)

@@ -131,7 +131,7 @@ def discover_plugins() -> dict[str, PluginInfo]:
                 )
                 if info.plugin_id not in discovered:
                     discovered[info.plugin_id] = info
-            except (json.JSONDecodeError, KeyError) as e:
+            except (OSError, ValueError, AttributeError) as e:
                 _get_log(__name__).warning("Invalid manifest in %s: %s", plugin_path, e)
 
     return discovered

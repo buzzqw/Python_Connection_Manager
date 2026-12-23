@@ -56,16 +56,21 @@ def _form_row(label_text: str, widget: Gtk.Widget, grid: Gtk.Grid, row: int):
     grid.attach(widget, 1, row, 1, 1)
 
 
+# Modalità di apertura SFTP/FTP nell'ordine delle voci dei due menu a tendina.
+_MODI_FT = (protocols.MODE_BROWSER_INT, protocols.MODE_BROWSER_EXT,
+            protocols.MODE_TERM_INT, protocols.MODE_TERM_EXT)
+
+
+def _indice_modo_ft(modo) -> int:
+    return _MODI_FT.index(modo) if modo in _MODI_FT else 0
+
+
 def _combo_idx_to_sftp_mode(combo: Gtk.ComboBoxText) -> str:
-    idx = combo.get_active()
-    return [protocols.MODE_BROWSER_INT, protocols.MODE_BROWSER_EXT,
-            protocols.MODE_TERM_INT, protocols.MODE_TERM_EXT][max(0, idx)]
+    return _MODI_FT[max(0, combo.get_active())]
 
 
 def _combo_idx_to_ftp_mode(combo: Gtk.ComboBoxText) -> str:
-    idx = combo.get_active()
-    return [protocols.MODE_BROWSER_INT, protocols.MODE_BROWSER_EXT,
-            protocols.MODE_TERM_INT, protocols.MODE_TERM_EXT][max(0, idx)]
+    return _MODI_FT[max(0, combo.get_active())]
 
 
 def _combo_idx_to_tunnel(combo: Gtk.ComboBoxText) -> str:
@@ -124,6 +129,8 @@ class SessionDialog(Gtk.Dialog):
         self._gruppo_iniziale = gruppo or ""
         self._macros: list[dict] = []
         self._is_new = not bool(nome and dati)  # True = nuova sessione
+        # Chiamata dal pulsante "Salva", che non chiude il dialogo.
+        self.on_applica = None
 
         self.set_default_size(780, 800)
         self._init_ui()
@@ -171,6 +178,7 @@ class SessionDialog(Gtk.Dialog):
         self.combo_template.append("", t("sd.template.none"))
         self._carica_templates()
         self.combo_template.set_tooltip_text(t("tt.template"))
+        self.combo_template.set_active_id("")
         self.combo_template.connect("changed", self._on_template_changed)
         _form_row(t("sd.template.label"), self.combo_template, top_grid, 3)
 
@@ -255,13 +263,13 @@ class SessionDialog(Gtk.Dialog):
         self.entry_password.set_tooltip_text(t("tt.password"))
 
         btn_gen_pwd = Gtk.Button()
-        btn_gen_pwd.set_tooltip_text("Genera password casuale")
+        btn_gen_pwd.set_tooltip_text(t("sd.pwd.generate_tt"))
         btn_gen_pwd.set_relief(Gtk.ReliefStyle.NONE)
         btn_gen_pwd.add(Gtk.Image.new_from_icon_name("changes-prevent-symbolic", Gtk.IconSize.BUTTON))
         btn_gen_pwd.connect("clicked", self._on_generate_password)
 
         btn_toggle_pwd = Gtk.Button()
-        btn_toggle_pwd.set_tooltip_text("Mostra/Nascondi password")
+        btn_toggle_pwd.set_tooltip_text(t("sd.pwd.toggle_tt"))
         btn_toggle_pwd.set_relief(Gtk.ReliefStyle.NONE)
         self._pwd_toggle_img = Gtk.Image.new_from_icon_name("document-properties-symbolic", Gtk.IconSize.BUTTON)
         btn_toggle_pwd.add(self._pwd_toggle_img)
@@ -1203,6 +1211,7 @@ class SessionDialog(Gtk.Dialog):
         ssh_dir = os.path.expanduser("~/.ssh")
         if not os.path.isdir(ssh_dir):
             self.combo_chiavi.set_active(0)
+            self.entry_pkey.set_text(pkey)
             return
         try:
             for f in sorted(os.listdir(ssh_dir)):
@@ -1221,14 +1230,15 @@ class SessionDialog(Gtk.Dialog):
         except Exception as e:
             _get_log(__name__).debug("Scansione ~/.ssh fallita: %s", e)
         self.combo_chiavi.set_active(0)
-        # Seleziona la chiave salvata usando il valore letto prima che i segnali la svuotassero
+        # Seleziona la chiave salvata usando il valore letto prima che i segnali
+        # la svuotassero. Solo se sta davvero in ~/.ssh: altrove l'elenco non
+        # la contiene e il percorso scritto dall'utente va lasciato com'è.
         if pkey:
-            nome = "~/.ssh/" + os.path.basename(pkey)
-            model = self.combo_chiavi.get_model()
-            for i, row in enumerate(model):
-                if row[0] == nome:
-                    self.combo_chiavi.set_active(i)
-                    break
+            reale = os.path.expanduser(pkey)
+            if os.path.dirname(reale) == ssh_dir:
+                self._set_combo_active_text(
+                    self.combo_chiavi, "~/.ssh/" + os.path.basename(reale))
+            self.entry_pkey.set_text(pkey)
 
     def _on_chiave_selezionata(self, combo):
         testo = combo.get_active_text() or ""
@@ -1285,7 +1295,10 @@ class SessionDialog(Gtk.Dialog):
         nome = self._chiedi_testo("Nome file chiave", f"Nome del file in ~/.ssh/:", nome_default)
         if not nome:
             return
-        percorso = os.path.join(ssh_dir, nome.strip())
+        nome = os.path.basename(nome.strip())
+        if nome in ("", ".", ".."):
+            return
+        percorso = os.path.join(ssh_dir, nome)
 
         if os.path.exists(percorso):
             if not self._conferma(f"La chiave '{nome}' esiste già. Sovrascrivere?"):
@@ -1296,7 +1309,12 @@ class SessionDialog(Gtk.Dialog):
         if passphrase is None:
             return
 
-        cmd = ["ssh-keygen", "-t", tipo, "-f", percorso, "-C", commento]
+        # ssh-keygen chiede da terminale se sovrascrivere e qui un terminale non
+        # c'è: genera in una cartella temporanea e poi sostituisce. Così una
+        # generazione fallita non tocca la chiave esistente.
+        temporanea = tempfile.mkdtemp(prefix=".pcm-key-", dir=ssh_dir)
+        nuova = os.path.join(temporanea, "chiave")
+        cmd = ["ssh-keygen", "-t", tipo, "-f", nuova, "-C", commento]
         if bits:
             cmd += ["-b", bits]
 
@@ -1324,16 +1342,13 @@ class SessionDialog(Gtk.Dialog):
                 stdin=subprocess.DEVNULL, env=env,
             )
             if result.returncode == 0:
-                os.chmod(percorso, 0o600)
+                os.chmod(nuova, 0o600)
+                os.replace(nuova, percorso)
+                os.replace(nuova + ".pub", percorso + ".pub")
                 self.entry_pkey.set_text(percorso)
                 self._carica_chiavi_esistenti()
                 # Seleziona la nuova chiave nel combo
-                nome_combo = f"~/.ssh/{nome.strip()}"
-                model = self.combo_chiavi.get_model()
-                for i, row in enumerate(model):
-                    if row[0] == nome_combo:
-                        self.combo_chiavi.set_active(i)
-                        break
+                self._set_combo_active_text(self.combo_chiavi, f"~/.ssh/{nome}")
                 self._alert(f"✓ Chiave generata!\n\nPrivata: {percorso}\nPubblica: {percorso}.pub")
             else:
                 self._alert(f"Errore ssh-keygen:\n{result.stderr}")
@@ -1342,6 +1357,7 @@ class SessionDialog(Gtk.Dialog):
         except Exception as e:
             self._alert(str(e))
         finally:
+            shutil.rmtree(temporanea, ignore_errors=True)
             if askpass:
                 with contextlib.suppress(OSError):
                     os.unlink(askpass)
@@ -1384,7 +1400,9 @@ class SessionDialog(Gtk.Dialog):
         box.set_margin_top(12); box.set_margin_bottom(8)
 
         lbl = Gtk.Label()
-        lbl.set_markup(t("sd.pubkey.send_info", target=target, port=port, pub_key=pub_path))
+        lbl.set_markup(t("sd.pubkey.send_info", target=GLib.markup_escape_text(target),
+                         port=GLib.markup_escape_text(port),
+                         pub_key=GLib.markup_escape_text(pub_path)))
         lbl.set_xalign(0.0); lbl.set_line_wrap(True)
         box.pack_start(lbl, False, False, 0)
 
@@ -1423,21 +1441,17 @@ class SessionDialog(Gtk.Dialog):
         if resp == Gtk.ResponseType.OK:
             import shlex
             cmd_str = f"ssh-copy-id -i {shlex.quote(pub_path)} -p {shlex.quote(port)} {shlex.quote(target)}"
-            cmd_quoted = shlex.quote(cmd_str)
-            # Apri in terminale
-            for term in ["xterm", "gnome-terminal", "xfce4-terminal", "konsole"]:
-                if shutil.which(term):
-                    if term == "xterm":
-                        subprocess.Popen([term, "-title", t("sd.pubkey.ssh_title"),
-                                         "-e", f"bash -c {cmd_quoted}; echo; echo {shlex.quote(t('sd.pubkey.press_enter'))}; read"])
-                    elif term in ("gnome-terminal", "xfce4-terminal"):
-                        subprocess.Popen([term, "--", "bash", "-c",
-                                         f"{cmd_str}; echo; echo '{t('sd.pubkey.press_enter')}'; read"])
-                    else:
-                        subprocess.Popen([term, "-e", f"bash -c {cmd_quoted}; read"])
-                    break
-            else:
-                subprocess.Popen(["bash", "-c", cmd_str])
+            script = (f"{cmd_str}; echo; echo {shlex.quote(t('sd.pubkey.press_enter'))}; read")
+            from session_command import argv_terminale_esterno, installed_tools
+            terminali = installed_tools("terminal")
+            if not terminali:
+                # Senza un terminale la richiesta della password resterebbe invisibile.
+                self._alert(t("sd.pubkey.no_terminal", cmd=cmd_str))
+                return
+            try:
+                subprocess.Popen(argv_terminale_esterno(terminali[0], script))
+            except OSError as e:
+                self._alert(str(e))
 
     def _mostra_chiave_pubblica(self):
         pkey = self.entry_pkey.get_text().strip()
@@ -1449,7 +1463,8 @@ class SessionDialog(Gtk.Dialog):
             self._alert(t("sd.pubkey.not_found", path=pub_path))
             return
         try:
-            contenuto = open(pub_path).read().strip()
+            with open(pub_path) as f:
+                contenuto = f.read().strip()
         except Exception as e:
             self._alert(str(e))
             return
@@ -1465,7 +1480,7 @@ class SessionDialog(Gtk.Dialog):
         box.set_margin_top(12);   box.set_margin_bottom(8)
 
         lbl = Gtk.Label()
-        lbl.set_markup(f"<b>{pub_path}</b>")
+        lbl.set_markup(f"<b>{GLib.markup_escape_text(pub_path)}</b>")
         lbl.set_xalign(0.0)
         box.pack_start(lbl, False, False, 4)
 
@@ -1551,8 +1566,10 @@ class SessionDialog(Gtk.Dialog):
         ctx = widget.get_style_context()
         ctx.add_class("error")
         GLib.timeout_add(2500, lambda: ctx.remove_class("error"))
+        if not hasattr(widget, "_tooltip_normale"):
+            widget._tooltip_normale = widget.get_tooltip_text()
         widget.set_tooltip_text(msg)
-        GLib.timeout_add(5000, lambda: widget.set_tooltip_text("") and False)
+        GLib.timeout_add(5000, lambda: widget.set_tooltip_text(widget._tooltip_normale))
 
     def _conferma(self, msg: str) -> bool:
         dlg = Gtk.MessageDialog(
@@ -1614,8 +1631,8 @@ class SessionDialog(Gtk.Dialog):
 
     def _on_template_changed(self, combo):
         """Apply template fields when a template is selected."""
-        active = combo.get_active_text()
-        if not active or active == t("sd.template.none"):
+        active = combo.get_active_id()
+        if not active:
             return
         try:
             from config_manager import get_templates
@@ -1635,7 +1652,9 @@ class SessionDialog(Gtk.Dialog):
                     if not self.entry_host.get_text():
                         self.entry_host.set_text(str(value) if value else "")
                 elif field == "port" and hasattr(self, "entry_port"):
-                    if not self.entry_port.get_text():
+                    # Una sessione nuova ha già la porta predefinita: quella
+                    # del template è una scelta esplicita e la sostituisce.
+                    if self._is_new or not self.entry_port.get_text():
                         self.entry_port.set_text(str(value) if value else "")
                 elif field == "user" and hasattr(self, "entry_user"):
                     if not self.entry_user.get_text():
@@ -1650,7 +1669,10 @@ class SessionDialog(Gtk.Dialog):
                     if not self.entry_totp_secret.get_text():
                         self.entry_totp_secret.set_text(str(value) if value else "")
 
+            porta = self.entry_port.get_text()
             self._aggiorna_proto_fields()
+            if template.get("port"):
+                self.entry_port.set_text(porta)
         except Exception:
             from pcm_logging import get_logger
             _log = get_logger(__name__)
@@ -1702,25 +1724,26 @@ class SessionDialog(Gtk.Dialog):
 
         menu = Gtk.Menu()
 
-        def _gen(length, label_hint=""):
+        def _gen(length, label_hint):
             pwd = generate_password(length=length)
-            label = f"{label_hint} ({length} caratteri)" if label_hint else f"{length} caratteri"
-            mi = Gtk.MenuItem(label=label)
+            mi = Gtk.MenuItem(label=f"{label_hint} ({t('sd.pwd.chars', n=length)})")
             mi.connect("activate", lambda _: self.entry_password.set_text(pwd))
             menu.append(mi)
 
-        _gen(16, "Standard")
-        _gen(20, "Consigliata")
-        _gen(32, "Massima")
-        _gen(48, "Paranoica")
+        _gen(16, t("sd.pwd.standard"))
+        _gen(20, t("sd.pwd.recommended"))
+        _gen(32, t("sd.pwd.max"))
+        _gen(48, t("sd.pwd.paranoid"))
         menu.append(Gtk.SeparatorMenuItem())
 
         try:
             from password_tools import generate_passphrase
-            phrase = generate_passphrase(num_words=4)
+            phrase = generate_passphrase(num_words=6)
         except Exception:
-            phrase = "word-word-word-word99"
-        mi_pass = Gtk.MenuItem(label=f"Passphrase (4 parole)")
+            menu.show_all()
+            menu.popup_at_widget(button, Gdk.Gravity.SOUTH, Gdk.Gravity.NORTH, None)
+            return
+        mi_pass = Gtk.MenuItem(label=t("sd.pwd.passphrase", n=6))
         mi_pass.connect("activate", lambda _: self.entry_password.set_text(phrase))
         menu.append(mi_pass)
 
@@ -1783,9 +1806,9 @@ class SessionDialog(Gtk.Dialog):
 
     def _show_test_result(self, success: bool, detail: str):
         if success:
-            markup = f"<span foreground='green'><b>{t('sd.test_ok')}</b> ({detail})</span>"
+            markup = f"<span foreground='green'><b>{t('sd.test_ok')}</b> ({GLib.markup_escape_text(detail)})</span>"
         else:
-            markup = f"<span foreground='red'><b>{t('sd.test_fail')}</b>: {detail}</span>"
+            markup = f"<span foreground='red'><b>{t('sd.test_fail')}</b>: {GLib.markup_escape_text(detail)}</span>"
         dlg = Gtk.MessageDialog(
             transient_for=self,
             modal=True,
@@ -1894,12 +1917,19 @@ class SessionDialog(Gtk.Dialog):
                     child.set_visible(visible)
                     child.set_no_show_all(not visible)
 
-    def _set_combo_active_text(self, combo: Gtk.ComboBoxText, text: str):
+    def _set_combo_active_text(self, combo: Gtk.ComboBoxText, text: str,
+                               aggiungi: bool = False):
+        """Seleziona *text*. Con *aggiungi* un valore salvato ma non in elenco
+        (client non installato, velocità insolita) viene aggiunto: altrimenti
+        salvare il dialogo lo sostituirebbe con la prima voce."""
         model = combo.get_model()
         for i, row in enumerate(model):
             if row[0] == text:
                 combo.set_active(i)
                 return
+        if aggiungi and text:
+            combo.append_text(str(text))
+            combo.set_active(len(model) - 1)
 
     # ------------------------------------------------------------------
     # Popola dai dati esistenti
@@ -1960,7 +1990,7 @@ class SessionDialog(Gtk.Dialog):
         self.chk_infinite_scrollback.set_active(_inf_sb)
         self.spin_scrollback_lines.set_sensitive(not _inf_sb)
         self._lbl_scrollback.set_sensitive(not _inf_sb)
-        self._set_combo_active_text(self.combo_encoding, dati.get("term_encoding", "UTF-8"))
+        self._set_combo_active_text(self.combo_encoding, dati.get("term_encoding", "UTF-8"), True)
         self.combo_bell.set_active({"none": 0, "audible": 1, "visual": 2}.get(dati.get("term_bell", "none"), 0))
         self.chk_confirm_close.set_active(dati.get(
             "term_confirm_close", _ts.get("confirm_on_close", True)))
@@ -1996,7 +2026,7 @@ class SessionDialog(Gtk.Dialog):
         self.entry_jump_port.set_text(str(dati.get("jump_port", "22")))
 
         # RDP
-        self._set_combo_active_text(self.combo_rdp_client, dati.get("rdp_client", "xfreerdp"))
+        self._set_combo_active_text(self.combo_rdp_client, dati.get("rdp_client", ""), True)
         rdp_auth = dati.get("rdp_auth", "ntlm")
         self.combo_rdp_auth.set_active(1 if rdp_auth == "kerberos" else 0)
         self.chk_rdp_fs.set_active(dati.get("fullscreen", True))
@@ -2016,7 +2046,7 @@ class SessionDialog(Gtk.Dialog):
         self.combo_vnc_mode.set_active(1 if is_internal else 0)
         self.chk_vnc_internal.set_active(is_internal)
         self.combo_vnc_client.set_visible(not is_internal)
-        self._set_combo_active_text(self.combo_vnc_client, dati.get("vnc_client", "vncviewer"))
+        self._set_combo_active_text(self.combo_vnc_client, dati.get("vnc_client", ""), True)
         vnc_color = dati.get("vnc_color", 0)
         self.combo_vnc_color.set_active(vnc_color if isinstance(vnc_color, int) else 0)
         vnc_quality = dati.get("vnc_quality", 2)
@@ -2025,7 +2055,7 @@ class SessionDialog(Gtk.Dialog):
         # FTP
         self.chk_ftp_tls.set_active(dati.get("ftp_tls", False))
         self.chk_ftp_passive.set_active(dati.get("ftp_passive", True))
-        self._set_combo_active_text(self.combo_ftp_open, dati.get("ftp_open_mode", protocols.MODE_BROWSER_INT))
+        self.combo_ftp_open.set_active(_indice_modo_ft(dati.get("ftp_open_mode")))
 
         # WoL
         self.chk_wol.set_active(dati.get("wol_enabled", False))
@@ -2034,7 +2064,10 @@ class SessionDialog(Gtk.Dialog):
 
         # Seriale
         self.entry_serial_dev.set_text(dati.get("device", "/dev/ttyUSB0"))
-        self._set_combo_active_text(self.combo_baud, str(dati.get("baud", "115200")))
+        self._set_combo_active_text(self.combo_baud, str(dati.get("baud", "115200")), True)
+        self._set_combo_active_text(self.combo_data_bits, str(dati.get("data_bits", "8")), True)
+        self._set_combo_active_text(self.combo_parity, str(dati.get("parity", "None")), True)
+        self._set_combo_active_text(self.combo_stop_bits, str(dati.get("stop_bits", "1")), True)
 
         # Tunnel
         self._set_combo_active_text(self.combo_tunnel_type,
@@ -2046,9 +2079,9 @@ class SessionDialog(Gtk.Dialog):
         # Modalità apertura (tab Terminale)
         ssh_open = dati.get("ssh_open_mode", protocols.MODE_INTERNAL)
         self.combo_ssh_open.set_active(0 if ssh_open == protocols.MODE_INTERNAL else 1)
-        self._set_combo_active_text(self.combo_sftp_open, dati.get("sftp_open_mode", protocols.MODE_BROWSER_INT))
+        self.combo_sftp_open.set_active(_indice_modo_ft(dati.get("sftp_open_mode")))
         self._set_combo_active_text(
-            self.combo_term_ext, dati.get("terminal_type", t("sd.open_int_terminal")))
+            self.combo_term_ext, dati.get("terminal_type", ""), True)
         self.chk_log.set_active(dati.get("log_output", False))
         import os as _pcm_os
         _default_log = _pcm_os.path.join(_pcm_os.path.expanduser("~"), ".local", "share", "pcm", "logs")
@@ -2098,7 +2131,10 @@ class SessionDialog(Gtk.Dialog):
 
         # Profilo credenziali
         cred_prof = dati.get("credential_profile", "")
-        self.combo_credential_profile.set_active_id(cred_prof if cred_prof else "")
+        if not self.combo_credential_profile.set_active_id(cred_prof) and cred_prof:
+            # Elenco non leggibile (PCM bloccato) o profilo rimosso.
+            self.combo_credential_profile.append(cred_prof, cred_prof)
+            self.combo_credential_profile.set_active_id(cred_prof)
 
         # Template
         template_name = dati.get("template_name", "")
@@ -2254,8 +2290,15 @@ class SessionDialog(Gtk.Dialog):
                         self.entry_password, t("sd.val.sftp_no_cred"))
         return True
 
+    def run(self):
+        """Chiudere la finestra (Esc, X) equivale ad annullare."""
+        resp = super().run()
+        if resp in (Gtk.ResponseType.DELETE_EVENT, Gtk.ResponseType.NONE):
+            return Gtk.ResponseType.CANCEL
+        return resp
+
     def _on_response(self, dialog, response_id):
-        if response_id == Gtk.ResponseType.CANCEL:
+        if response_id in (Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT):
             return
         if response_id == 102:
             self.stop_emission_by_name("response")
@@ -2265,7 +2308,10 @@ class SessionDialog(Gtk.Dialog):
             self.stop_emission_by_name("response")
             return
         if response_id == Gtk.ResponseType.APPLY:
+            # "Salva": registra e lascia aperto il dialogo.
             self.stop_emission_by_name("response")
+            if self.on_applica is not None:
+                self.on_applica()
 
     def get_data(self) -> tuple[str, dict]:
         proto = PROTOCOLLI[self.combo_proto.get_active()]
@@ -2300,7 +2346,7 @@ class SessionDialog(Gtk.Dialog):
             "totp_secret":    self.entry_totp_secret.get_text().strip(),
             "tags":           self.entry_tags.get_text().strip(),
             "is_template":    self.chk_is_template.get_active(),
-            "template_name":  self.combo_template.get_active_text() or "",
+            "template_name":  self.combo_template.get_active_id() or "",
             "jump_host":      self.entry_jump_host.get_text().strip(),
             "jump_user":      self.entry_jump_user.get_text().strip(),
             "jump_port":      self.entry_jump_port.get_text().strip(),
@@ -2382,19 +2428,11 @@ class SessionDialog(Gtk.Dialog):
             "credential_profile": self.combo_credential_profile.get_active_id() or "",
         }
 
-        # Conserva campi legacy compatibilità che esistevano già
-        if proto == "file_transfer" and ft_proto == "SFTP":
-            d["private_key"] = self.entry_pkey.get_text().strip()
-            for f in ("jump_host", "jump_user", "jump_port", "strict_host",
-                      "keepalive", "agent_forward"):
-                if f in d:
-                    pass
-
-        # Conserva i metadati interni non editabili nella UI (es. la
-        # provenienza "sshconfig"), altrimenti una modifica del profilo
-        # perderebbe il collegamento con ~/.ssh/config.
+        # Conserva ciò che il dialogo non mostra (opzioni legacy_*, provenienza
+        # "sshconfig", campi dei plugin): modificare un profilo non deve
+        # cancellarlo. I campi estranei al protocollo cadono nel filtro finale.
         for chiave, valore in self._dati_originali.items():
-            if chiave.startswith("_") and not chiave.startswith("_inherits_"):
+            if not chiave.startswith("_inherits_"):
                 d.setdefault(chiave, valore)
 
         # Raccogli campi dai plugin
@@ -2409,5 +2447,12 @@ class SessionDialog(Gtk.Dialog):
         # Filtra solo i campi rilevanti per il protocollo
         allowed = protocols.PROTO_FIELDS.get(proto, set(d.keys()))
         d = {k: v for k, v in d.items() if k in allowed}
+
+        # Template invariato: segnala quali valori arrivano da lì, così il
+        # salvataggio non li copia nel profilo spezzando l'ereditarietà.
+        orig = self._dati_originali
+        if orig.get("_inherits_from") and orig["_inherits_from"] == d.get("template_name"):
+            d["_inherits_from"] = orig["_inherits_from"]
+            d["_inherits_values"] = orig.get("_inherits_values") or {}
 
         return self.entry_nome.get_text().strip(), d

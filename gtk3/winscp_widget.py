@@ -17,8 +17,10 @@ Thread GTK-safe: tutti gli aggiornamenti UI via GLib.idle_add().
 
 import contextlib
 import os
+import re
 import stat
 import shutil
+import tempfile
 import threading
 import time
 from collections import deque
@@ -38,6 +40,7 @@ except ImportError:
 from translations import t
 from pcm_logging import get_logger as _get_log
 from protocols import is_ftps
+from sftp_browser import sftp_rmtree
 
 _log = _get_log(__name__)
 
@@ -84,6 +87,34 @@ class TransferJob:
         self.velocita   = 0
         self.t_inizio   = 0.0
         self.annulla    = False     # flag: interrompi trasferimento in corso
+        self.mtime      = None      # se impostata, data da dare al file copiato
+
+
+@contextlib.contextmanager
+def _file_download(dst: str):
+    """Apre un file provvisorio accanto a `dst` e lo sostituisce solo se il
+    blocco termina senza errori: un download interrotto non deve né troncare
+    il file esistente né lasciarne uno parziale che sembri completo."""
+    finale = os.path.realpath(dst)
+    fd, tmp = tempfile.mkstemp(prefix=".pcm-part-", dir=os.path.dirname(finale))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            yield f
+        if os.path.exists(finale):
+            shutil.copymode(finale, tmp)
+        else:
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(tmp, 0o666 & ~umask)
+        os.replace(tmp, finale)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+class _Annullato(Exception):
+    """Trasferimento interrotto dall'utente o dalla chiusura della scheda."""
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +135,7 @@ class FilePanel(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.titolo = titolo
         self.path   = ""
+        self._nav_gen = 0   # scarta gli elenchi arrivati in ritardo
         self._init_ui()
 
     def _init_ui(self):
@@ -195,6 +227,39 @@ class FilePanel(Gtk.Box):
     def aggiorna(self):
         self.naviga(self.path)
 
+    def _naviga_async(self, path: str):
+        """Elenca `path` in un thread e ci si sposta solo se l'elenco riesce.
+
+        Cambiare self.path prima dell'esito farebbe puntare upload e nuove
+        cartelle a una directory inesistente mentre a video resta la vecchia."""
+        path = path or self.path
+        self._nav_gen += 1
+        threading.Thread(target=self._list_thread, args=(path, self._nav_gen),
+                         daemon=True).start()
+
+    def _list_thread(self, path: str, gen: int):
+        try:
+            voci = self._elenca(path)
+            GLib.idle_add(self._elenco_pronto, path, gen, voci)
+        except Exception as e:
+            GLib.idle_add(self._elenco_fallito, gen, str(e))
+
+    def _elenca(self, path: str) -> list:
+        raise NotImplementedError
+
+    def _elenco_pronto(self, path: str, gen: int, voci: list):
+        if gen != self._nav_gen:
+            return
+        self.path = path
+        self.path_entry.set_text(path)
+        self._popola(voci)
+
+    def _elenco_fallito(self, gen: int, msg: str):
+        if gen != self._nav_gen:
+            return
+        self.path_entry.set_text(self.path)
+        self._status.set_text(f"  ✖ {msg}")
+
     def _vai_su(self):
         parent = str(Path(self.path).parent)
         if parent != self.path:
@@ -227,7 +292,8 @@ class FilePanel(Gtk.Box):
                 v.get("path", ""),
                 v.get("size", 0) or 0,
             ])
-        self._status.set_text(f"  {len(voci)} elementi  |  {self.path}")
+        n = sum(1 for v in voci if v["nome"] != "..")
+        self._status.set_text(f"  {n} elementi  |  {self.path}")
 
     # ------------------------------------------------------------------
     # Selezione
@@ -240,6 +306,11 @@ class FilePanel(Gtk.Box):
         result = []
         for p in paths:
             it = model.get_iter(p)
+            # ".." è una scorciatoia di navigazione, non un file: con
+            # "seleziona tutto" elimina/trasferisci agirebbero sulla cartella
+            # superiore.
+            if model.get_value(it, C_NOME) == "..":
+                continue
             result.append({
                 "nome":   model.get_value(it, C_NOME),
                 "is_dir": model.get_value(it, C_ISDIR),
@@ -301,6 +372,39 @@ class FilePanel(Gtk.Box):
         result = entry.get_text().strip() if resp == Gtk.ResponseType.OK else None
         dlg.destroy()
         return result
+
+    def _elimina_async(self, sel: list, elimina):
+        """Elimina in un thread: una cartella grande bloccherebbe la finestra."""
+        self._status.set_text(f"  {t('winscp.deleting')}")
+
+        def _lavoro():
+            errori = []
+            for v in sel:
+                try:
+                    elimina(v)
+                except Exception as e:
+                    errori.append(f"{v['nome']}: {e}")
+            GLib.idle_add(self._eliminazione_finita, errori)
+
+        threading.Thread(target=_lavoro, daemon=True).start()
+
+    def _eliminazione_finita(self, errori: list):
+        self.aggiorna()
+        if errori:
+            self._errore_ui("\n".join(errori[:10]))
+
+    def _errore_ui(self, msg: str):
+        GLib.idle_add(self._mostra_errore, msg)
+
+    def _mostra_errore(self, msg: str):
+        parent = self.get_toplevel()
+        dlg = Gtk.MessageDialog(
+            transient_for=parent if isinstance(parent, Gtk.Window) else None, modal=True,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK, text=msg
+        )
+        dlg.run()
+        dlg.destroy()
 
     def _conferma(self, msg: str) -> bool:
         dlg = Gtk.MessageDialog(
@@ -388,7 +492,7 @@ class LocalPanel(FilePanel):
                 lambda: ws._accoda_upload(sel) if ws else None)
         menu.append(Gtk.SeparatorMenuItem())
         _mi(t("winscp.new_folder"), self._nuova_cartella)
-        if sel and not sel[0]["is_dir"]:
+        if sel:
             _mi(t("winscp.ctx_delete"), lambda: self._elimina(sel))
         menu.append(Gtk.SeparatorMenuItem())
         _mi(t("winscp.ctx_refresh"), self.aggiorna)
@@ -410,8 +514,11 @@ class LocalPanel(FilePanel):
         if self._conferma(f"Eliminare: {nomi}?"):
             for v in sel:
                 try:
-                    if v["is_dir"]: shutil.rmtree(v["path"])
-                    else:           os.remove(v["path"])
+                    # Un link a cartella va scollegato, non percorso.
+                    if v["is_dir"] and not os.path.islink(v["path"]):
+                        shutil.rmtree(v["path"])
+                    else:
+                        os.remove(v["path"])
                 except Exception as e:
                     self._errore(str(e))
             self.aggiorna()
@@ -439,36 +546,32 @@ class RemotePanel(FilePanel):
             home = sftp.normalize(".")
         except Exception:
             home = "/"
+        self.path = home
         self.naviga(home)
 
     def naviga(self, path: str):
-        self.path = path
-        self.path_entry.set_text(path)
-        threading.Thread(target=self._list_thread, args=(path,), daemon=True).start()
+        self._naviga_async(path)
 
-    def _list_thread(self, path: str):
-        try:
-            entries = self._sftp.listdir_attr(path)
-            voci = [{"nome": "..", "is_dir": True,
-                     "path": str(Path(path).parent), "size": 0, "mtime": "", "attr": ""}]
-            dirs  = sorted([e for e in entries if stat.S_ISDIR(e.st_mode)],
-                            key=lambda e: e.filename.lower())
-            files = sorted([e for e in entries if not stat.S_ISDIR(e.st_mode)],
-                            key=lambda e: e.filename.lower())
-            for e in dirs + files:
-                mtime = datetime.fromtimestamp(e.st_mtime).strftime("%d.%m.%Y %H:%M:%S") \
-                        if e.st_mtime else ""
-                voci.append({
-                    "nome":   e.filename,
-                    "is_dir": stat.S_ISDIR(e.st_mode),
-                    "path":   path.rstrip("/") + "/" + e.filename,
-                    "size":   e.st_size or 0,
-                    "mtime":  mtime,
-                    "attr":   _fmt_attr(e.st_mode),
-                })
-            GLib.idle_add(self._popola, voci)
-        except Exception as e:
-            GLib.idle_add(self._status.set_text, f"  ✖ {e}")
+    def _elenca(self, path: str) -> list:
+        entries = self._sftp.listdir_attr(path)
+        voci = [{"nome": "..", "is_dir": True,
+                 "path": str(Path(path).parent), "size": 0, "mtime": "", "attr": ""}]
+        dirs  = sorted([e for e in entries if stat.S_ISDIR(e.st_mode)],
+                        key=lambda e: e.filename.lower())
+        files = sorted([e for e in entries if not stat.S_ISDIR(e.st_mode)],
+                        key=lambda e: e.filename.lower())
+        for e in dirs + files:
+            mtime = datetime.fromtimestamp(e.st_mtime).strftime("%d.%m.%Y %H:%M:%S") \
+                    if e.st_mtime else ""
+            voci.append({
+                "nome":   e.filename,
+                "is_dir": stat.S_ISDIR(e.st_mode),
+                "path":   path.rstrip("/") + "/" + e.filename,
+                "size":   e.st_size or 0,
+                "mtime":  mtime,
+                "attr":   _fmt_attr(e.st_mode),
+            })
+        return voci
 
     def _vai_home(self):
         try:
@@ -524,38 +627,9 @@ class RemotePanel(FilePanel):
     def _elimina(self, sel: list):
         nomi = ", ".join(v["nome"] for v in sel)
         if self._conferma(f"Eliminare dal remoto: {nomi}?"):
-            for v in sel:
-                try:
-                    if v["is_dir"]: self._rmdir_ricorsivo(v["path"])
-                    else:           self._sftp.remove(v["path"])
-                except Exception as e:
-                    self._errore_ui(str(e))
-            self.aggiorna()
-
-    def _rmdir_ricorsivo(self, path: str):
-        try:
-            for attr in self._sftp.listdir_attr(path):
-                fp = path.rstrip("/") + "/" + attr.filename
-                if stat.S_ISDIR(attr.st_mode):
-                    self._rmdir_ricorsivo(fp)
-                else:
-                    self._sftp.remove(fp)
-            self._sftp.rmdir(path)
-        except Exception:
-            from pcm_logging import get_logger
-            get_logger(__name__).warning("Errore rimozione remota SFTP '%s'", path, exc_info=True)
-
-    def _errore_ui(self, msg: str):
-        GLib.idle_add(self._mostra_errore, msg)
-
-    def _mostra_errore(self, msg: str):
-        dlg = Gtk.MessageDialog(
-            transient_for=self.get_toplevel(), modal=True,
-            message_type=Gtk.MessageType.ERROR,
-            buttons=Gtk.ButtonsType.OK, text=msg
-        )
-        dlg.run()
-        dlg.destroy()
+            self._elimina_async(sel, lambda v: (
+                sftp_rmtree(self._sftp, v["path"]) if v["is_dir"]
+                else self._sftp.remove(v["path"])))
 
 
 # ---------------------------------------------------------------------------
@@ -853,27 +927,17 @@ class WinScpWidget(Gtk.Box):
 
     def _connetti(self):
         try:
-            host = self._profilo.get("host", "")
-            port = int(self._profilo.get("port", 22))
-            user = self._profilo.get("user", "")
-            pwd  = self._profilo.get("password", "")
-            pkey = self._profilo.get("private_key", "")
-
             # Stessa politica host-key della connessione SSH/SFTP da riga di
             # comando: con strict disattivato chiediamo conferma all'utente
             # prima di fidarci di un host
             # sconosciuto (mai AutoAddPolicy: accetterebbe silenziosamente un
             # host non verificato, esponendo a MITM al primo accesso).
-            from session_command import make_ssh_client
+            from session_command import make_ssh_client, ssh_connect_kwargs
 
             def _nuovo_client():
                 return make_ssh_client(self._profilo, confirm_host_key=self._conferma_host_key)
 
-            kw = {"hostname": host, "port": port, "username": user, "timeout": 15}
-            if pkey and os.path.isfile(pkey):
-                kw["key_filename"] = pkey
-            elif pwd:
-                kw["password"] = pwd
+            kw = ssh_connect_kwargs(self._profilo, timeout=15)
 
             # Connessione principale per navigazione
             self._ssh = _nuovo_client()
@@ -954,15 +1018,38 @@ class WinScpWidget(Gtk.Box):
         sel = self._local_panel.selezione()
         if not sel:
             return
+        base = self._remote_panel.path
+        self._prepara_jobs(lambda: self._espandi_upload(sel, base), self._esegui_jobs)
+
+    def _espandi_upload(self, sel: list, base: str) -> list:
         jobs = []
         for v in sel:
-            rpath = self._remote_panel.path.rstrip("/") + "/" + v["nome"]
+            rpath = base.rstrip("/") + "/" + v["nome"]
             if v["is_dir"]:
                 jobs += self._jobs_upload_dir(v["path"], rpath)
             else:
                 jobs.append(TransferJob("upload", v["path"], rpath,
                                         size=v["size"], nome=v["nome"]))
-        self._esegui_jobs(jobs)
+        return jobs
+
+    def _prepara_jobs(self, espandi, poi):
+        """Esegue espandi() in un thread e passa i job a poi() sul thread GTK.
+
+        Percorrere un albero remoto richiede una richiesta di rete per
+        cartella: farlo nel gestore del clic congelava l'interfaccia."""
+        def _lavoro():
+            try:
+                jobs = espandi()
+            except Exception as e:
+                self._ui_idle(self._remote_panel._mostra_errore, str(e))
+                return
+            self._ui_idle(poi, jobs)
+
+        threading.Thread(target=_lavoro, daemon=True).start()
+
+    def _metti_in_attesa(self, jobs: list):
+        for job in jobs:
+            self._coda.aggiungi_in_attesa(job)
 
     def _download_selezione(self):
         if not self._sftp or not self._remote_panel:
@@ -970,18 +1057,22 @@ class WinScpWidget(Gtk.Box):
         sel = self._remote_panel.selezione()
         if not sel:
             return
+        base = self._local_panel.path
+        self._prepara_jobs(lambda: self._espandi_download(sel, base), self._esegui_jobs)
+
+    def _espandi_download(self, sel: list, base: str) -> list:
         jobs = []
         for v in sel:
             safe_name = os.path.basename(v["nome"].rstrip("/\\"))
             if not safe_name or safe_name in (".", ".."):
                 continue
-            lpath = os.path.abspath(os.path.join(self._local_panel.path, safe_name))
+            lpath = os.path.abspath(os.path.join(base, safe_name))
             if v["is_dir"]:
                 jobs += self._jobs_download_dir(v["path"], lpath)
             else:
                 jobs.append(TransferJob("download", v["path"], lpath,
                                         size=v["size"], nome=safe_name))
-        self._esegui_jobs(jobs)
+        return jobs
 
     def _elimina_selezione(self):
         """Elimina la selezione nel pannello attivo (tenta remoto, poi locale)."""
@@ -1003,31 +1094,15 @@ class WinScpWidget(Gtk.Box):
         """Aggiunge i file selezionati dal pannello remoto alla coda senza avviarli."""
         if not self._sftp or not self._remote_panel:
             return
-        for v in sel:
-            safe_name = os.path.basename(v["nome"].rstrip("/\\"))
-            if not safe_name or safe_name in (".", ".."):
-                continue
-            lpath = os.path.abspath(os.path.join(self._local_panel.path, safe_name))
-            if v["is_dir"]:
-                for job in self._jobs_download_dir(v["path"], lpath):
-                    self._coda.aggiungi_in_attesa(job)
-            else:
-                self._coda.aggiungi_in_attesa(
-                    TransferJob("download", v["path"], lpath,
-                                size=v["size"], nome=safe_name))
+        base = self._local_panel.path
+        self._prepara_jobs(lambda: self._espandi_download(sel, base), self._metti_in_attesa)
 
     def _accoda_upload(self, sel: list):
         """Aggiunge i file selezionati dal pannello locale alla coda senza avviarli."""
         if not self._sftp or not self._remote_panel:
             return
-        n = 0
-        for v in sel:
-            if not v["is_dir"]:
-                rpath = self._remote_panel.path.rstrip("/") + "/" + v["nome"]
-                self._coda.aggiungi_in_attesa(
-                    TransferJob("upload", v["path"], rpath,
-                                size=v["size"], nome=v["nome"]))
-                n += 1
+        base = self._remote_panel.path
+        self._prepara_jobs(lambda: self._espandi_upload(sel, base), self._metti_in_attesa)
 
     def _avvia_coda(self):
         """Avvia tutti i job in attesa nella coda (chiamato dal pulsante ▶)."""
@@ -1115,10 +1190,9 @@ class WinScpWidget(Gtk.Box):
             rp = remote_dir.rstrip("/") + "/" + entry.name
             if entry.is_dir(follow_symlinks=False):
                 jobs += self._jobs_upload_dir(entry.path, rp)
-            else:
-                sz = entry.stat().st_size
+            elif entry.is_file():   # esclude link rotti, socket e FIFO
                 jobs.append(TransferJob("upload", entry.path, rp,
-                                        size=sz, nome=entry.name))
+                                        size=entry.stat().st_size, nome=entry.name))
         return jobs
 
     def _jobs_download_dir(self, remote_dir: str, local_dir: str,
@@ -1276,14 +1350,14 @@ class WinScpWidget(Gtk.Box):
                         remote_f.prefetch(job.size) if job.size else remote_f.prefetch()
                     except Exception as e:
                         _log.debug("SFTP prefetch non riuscito: %s", e)
-                with open(job.dst, "wb") as local_f:
+                with _file_download(job.dst) as local_f:
                     tx = 0
                     last_dl_update = 0.0
                     while True:
                         while self._coda.is_in_pausa() and not self._stopped:
                             time.sleep(0.3)
                         if job.annulla or self._stopped:
-                            return
+                            raise _Annullato
                         chunk = remote_f.read(CHUNK_SIZE)
                         if not chunk:
                             break
@@ -1298,39 +1372,57 @@ class WinScpWidget(Gtk.Box):
                             last_dl_update = now
             finally:
                 remote_f.close()
+            if job.mtime is not None:
+                os.utime(job.dst, (job.mtime, job.mtime))
         else:  # upload
-            size = os.path.getsize(job.src)
-            if not job.size:
-                job.size = size
-            with open(job.src, "rb") as local_f:
-                remote_f = self._sftp_transfer.open(job.dst, "wb")
-                try:
-                    if hasattr(remote_f, "set_pipelined"):
-                        try:
-                            remote_f.set_pipelined(True)
-                        except Exception as e:
-                            _log.debug("SFTP set_pipelined non riuscito: %s", e)
-                    tx = 0
-                    last_update = 0.0
-                    while True:
-                        while self._coda.is_in_pausa() and not self._stopped:
-                            time.sleep(0.3)
-                        if job.annulla or self._stopped:
-                            return
-                        chunk = local_f.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        remote_f.write(chunk)
-                        tx += len(chunk)
-                        job.trasferito = tx
-                        dt = time.time() - job.t_inizio
-                        job.velocita = int(tx / dt) if dt > 0 else 0
-                        now = time.monotonic()
-                        if now - last_update >= 0.1:
-                            self._ui_idle(self._coda.aggiorna_progress, ref, tx, job.size or tx)
-                            last_update = now
-                finally:
-                    remote_f.close()
+            job.size = os.path.getsize(job.src)
+            try:
+                self._sftp_transfer.stat(job.dst)
+                esisteva = True
+            except OSError:
+                esisteva = False
+            try:
+                self._carica_chunk(job, ref)
+            except Exception:
+                # Un file nuovo rimasto a metà sembrerebbe un caricamento
+                # riuscito. Uno preesistente non si cancella mai.
+                if not esisteva:
+                    with contextlib.suppress(Exception):
+                        self._sftp_transfer.remove(job.dst)
+                raise
+            if job.mtime is not None:
+                self._sftp_transfer.utime(job.dst, (job.mtime, job.mtime))
+
+    def _carica_chunk(self, job: TransferJob, ref):
+        with open(job.src, "rb") as local_f:
+            remote_f = self._sftp_transfer.open(job.dst, "wb")
+            try:
+                if hasattr(remote_f, "set_pipelined"):
+                    try:
+                        remote_f.set_pipelined(True)
+                    except Exception as e:
+                        _log.debug("SFTP set_pipelined non riuscito: %s", e)
+                tx = 0
+                last_update = 0.0
+                while True:
+                    while self._coda.is_in_pausa() and not self._stopped:
+                        time.sleep(0.3)
+                    if job.annulla or self._stopped:
+                        raise _Annullato
+                    chunk = local_f.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    remote_f.write(chunk)
+                    tx += len(chunk)
+                    job.trasferito = tx
+                    dt = time.time() - job.t_inizio
+                    job.velocita = int(tx / dt) if dt > 0 else 0
+                    now = time.monotonic()
+                    if now - last_update >= 0.1:
+                        self._ui_idle(self._coda.aggiorna_progress, ref, tx, job.size or tx)
+                        last_update = now
+            finally:
+                remote_f.close()
 
     # ------------------------------------------------------------------
     # Cleanup
@@ -1386,8 +1478,10 @@ class FtpTransferWorker(threading.Thread):
     Usa GLib.idle_add per tutti gli update UI — nessun segnale GObject.
     """
 
-    def __init__(self, ftp_factory, callback_progress, callback_done, callback_tutti_finiti):
+    def __init__(self, ftp_factory, callback_progress, callback_done, callback_tutti_finiti,
+                 in_pausa=lambda: False):
         super().__init__(daemon=True)
+        self._in_pausa              = in_pausa
         self._ftp_factory           = ftp_factory
         self._cb_progress           = callback_progress
         self._cb_done               = callback_done
@@ -1405,6 +1499,9 @@ class FtpTransferWorker(threading.Thread):
         try:
             ftp = self._ftp_factory()
         except Exception as e:
+            for _idx, job in self._jobs:
+                job.stato, job.errore = t("winscp.status_err"), str(e)
+                GLib.idle_add(self._cb_done, job, False, str(e))
             GLib.idle_add(self._cb_tutti_finiti)
             return
 
@@ -1435,11 +1532,6 @@ class FtpTransferWorker(threading.Thread):
                     # annullato, non "in errore".
                     ok, msg   = False, _annullato
                     job.stato = _annullato
-                    if job.op == "download":
-                        # Il file era stato troncato all'inizio: non lasciare
-                        # un download parziale che sembri completo.
-                        with contextlib.suppress(OSError):
-                            os.unlink(job.dst)
                 else:
                     ok, msg   = False, str(e)
                     job.stato = t("winscp.status_err")
@@ -1462,8 +1554,10 @@ class FtpTransferWorker(threading.Thread):
         """Download: RETR → file locale, a blocchi di CHUNK_SIZE."""
         os.makedirs(os.path.dirname(job.dst) or ".", exist_ok=True)
         tx = [0]
+        ultimo = [0.0]
 
         def _cb(chunk):
+            self._attendi_ripresa(job)
             if self._stop or job.annulla:
                 # Sollevare dall'interno di retrbinary salta voidresp(): il
                 # reply "226 Transfer complete" resterebbe sul socket di
@@ -1472,23 +1566,34 @@ class FtpTransferWorker(threading.Thread):
                 with contextlib.suppress(Exception):
                     ftp.abort()
                 raise ftplib.error_reply("annullato")
-            with open(job.dst, "ab") as f:
-                f.write(chunk)
+            local_f.write(chunk)
             tx[0] += len(chunk)
             job.trasferito = tx[0]
             dt = time.time() - job.t_inizio
             job.velocita = int(tx[0] / dt) if dt > 0 else 0
-            GLib.idle_add(self._cb_progress, job, tx[0], job.size or tx[0])
+            if time.monotonic() - ultimo[0] >= 0.1:
+                ultimo[0] = time.monotonic()
+                GLib.idle_add(self._cb_progress, job, tx[0], job.size or tx[0])
 
-        # Assicura file vuoto prima di partire
-        open(job.dst, "wb").close()
-        ftp.retrbinary(f"RETR {job.src}", _cb, blocksize=CHUNK_SIZE)
+        with _file_download(job.dst) as local_f:
+            ftp.retrbinary(f"RETR {job.src}", _cb, blocksize=CHUNK_SIZE)
+
+    def _attendi_ripresa(self, job: TransferJob):
+        while self._in_pausa() and not (self._stop or job.annulla):
+            time.sleep(0.3)
 
     def _carica(self, ftp: ftplib.FTP, job: TransferJob):
         """Upload: STOR → server FTP, a blocchi di CHUNK_SIZE."""
-        size = job.size or os.path.getsize(job.src)
-        job.size = size
+        size = job.size = os.path.getsize(job.src)
         tx = [0]
+        ultimo = [0.0]
+        try:
+            ftp.voidcmd("TYPE I")   # in ASCII molti server rispondono 550 a SIZE
+            esisteva = ftp.size(job.dst) is not None
+        except ftplib.Error as e:
+            # 550 = il file non c'è. Ogni altra risposta (es. SIZE non
+            # supportato) lascia il dubbio, e nel dubbio non si cancella nulla.
+            esisteva = not str(e).startswith("550")
 
         class _ChunkReader:
             """File-like wrapper che conta i byte e aggiorna il progresso."""
@@ -1496,6 +1601,7 @@ class FtpTransferWorker(threading.Thread):
                 inner_self._fp = fp
 
             def read(inner_self, n=-1):
+                self._attendi_ripresa(job)
                 if self._stop or job.annulla:
                     return b""
                 chunk = inner_self._fp.read(n if n > 0 else CHUNK_SIZE)
@@ -1504,11 +1610,16 @@ class FtpTransferWorker(threading.Thread):
                     job.trasferito = tx[0]
                     dt = time.time() - job.t_inizio
                     job.velocita = int(tx[0] / dt) if dt > 0 else 0
-                    GLib.idle_add(self._cb_progress, job, tx[0], size)
+                    if time.monotonic() - ultimo[0] >= 0.1:
+                        ultimo[0] = time.monotonic()
+                        GLib.idle_add(self._cb_progress, job, tx[0], size)
                 return chunk
 
         with open(job.src, "rb") as fp:
             ftp.storbinary(f"STOR {job.dst}", _ChunkReader(fp), blocksize=CHUNK_SIZE)
+        if (self._stop or job.annulla) and tx[0] < size and not esisteva:
+            with contextlib.suppress(Exception):
+                ftp.delete(job.dst)
 
 
 # ---------------------------------------------------------------------------
@@ -1521,10 +1632,14 @@ class FtpRemotePanel(FilePanel):
     def __init__(self, ftp: ftplib.FTP):
         super().__init__("🌐  Remoto FTP")
         self._ftp = ftp
+        # ftplib non è thread-safe: due comandi sovrapposti sul canale di
+        # controllo scambiano le risposte.
+        self.ftp_lock = threading.RLock()
         try:
             home = ftp.pwd()
         except Exception:
             home = "/"
+        self.path = home
         self.naviga(home)
 
     # ------------------------------------------------------------------
@@ -1532,23 +1647,19 @@ class FtpRemotePanel(FilePanel):
     # ------------------------------------------------------------------
 
     def naviga(self, path: str):
-        self.path = path
-        self.path_entry.set_text(path)
-        threading.Thread(target=self._list_thread, args=(path,), daemon=True).start()
+        self._naviga_async(path)
 
     def _vai_home(self):
         try:
-            home = self._ftp.pwd()
+            with self.ftp_lock:
+                home = self._ftp.pwd()
         except Exception:
             home = "/"
         self.naviga(home)
 
-    def _list_thread(self, path: str):
-        try:
-            voci = self._lista_directory(path)
-            GLib.idle_add(self._popola, voci)
-        except Exception as e:
-            GLib.idle_add(self._status.set_text, f"  ✖ {e}")
+    def _elenca(self, path: str) -> list:
+        with self.ftp_lock:
+            return self._lista_directory(path)
 
     def _lista_directory(self, path: str) -> list:
         """Prova MLSD → LIST raw → NLST. Ritorna lista voci."""
@@ -1633,9 +1744,7 @@ class FtpRemotePanel(FilePanel):
 
         if not any_ok:
             _log.warning("Tutti i tentativi di listing falliti per '%s'", path)
-            self._errore_ui("Impossibile elencare la directory remota: tutti i metodi sono falliti")
-
-        return voci  # fallback vuoto
+        raise OSError(f"Impossibile elencare la directory remota: {path}")
 
     @staticmethod
     def _parse_list_line(riga: str, base_path: str) -> dict | None:
@@ -1644,10 +1753,25 @@ class FtpRemotePanel(FilePanel):
         Formato: perms link user group size month day time/year name
         Esempio: drwxr-xr-x 2 user group 4096 Jan  1 12:00 dirname
         """
-        try:
-            riga = riga.encode("latin-1", errors="replace").decode("utf-8", errors="replace")
-        except Exception as e:
-            _get_log(__name__).debug("Decode FTP listing fallito: %s", e)
+        # Solo se il server manda UTF-8 e la connessione lo ha letto come
+        # latin-1. Un nome già decodificato bene va lasciato intatto.
+        with contextlib.suppress(UnicodeError):
+            riga = riga.encode("latin-1").decode("utf-8")
+
+        if re.match(r"total \d+\s*$", riga):   # intestazione di ls -l
+            return None
+
+        # Formato MS-DOS (IIS): 01-23-26  10:15AM  <DIR>|size  nome
+        dos = re.match(r"(\d\d-\d\d-\d{2,4}\s+\d\d:\d\d(?:[AP]M)?)\s+(<DIR>|\d+)\s+(.+)$", riga)
+        if dos:
+            nome = dos.group(3).strip()
+            is_dir = dos.group(2) == "<DIR>"
+            if nome in (".", "..") or "/" in nome:
+                return None
+            return {"nome": nome, "is_dir": is_dir,
+                    "path": base_path.rstrip("/") + "/" + nome,
+                    "size": 0 if is_dir else int(dos.group(2)),
+                    "mtime": dos.group(1), "attr": ""}
 
         parts = riga.split(None, 8)
         if len(parts) < 9:
@@ -1666,7 +1790,9 @@ class FtpRemotePanel(FilePanel):
         # Gestisci symlink (nome -> target)
         if " -> " in nome:
             nome = nome.split(" -> ")[0].strip()
-        if nome in (".", "..") or not nome:
+        # "/" in un nome può arrivare solo da un server malevolo o rotto e
+        # porterebbe i download fuori dalla cartella scelta.
+        if nome in (".", "..") or not nome or "/" in nome:
             return None
 
         is_dir = perms.startswith("d")
@@ -1719,7 +1845,8 @@ class FtpRemotePanel(FilePanel):
         nome = self._chiedi_nome(t("winscp.new_folder_remote"))
         if nome:
             try:
-                self._ftp.mkd(self.path.rstrip("/") + "/" + nome)
+                with self.ftp_lock:
+                    self._ftp.mkd(self.path.rstrip("/") + "/" + nome)
                 self.aggiorna()
             except Exception as e:
                 self._errore_ui(str(e))
@@ -1728,7 +1855,8 @@ class FtpRemotePanel(FilePanel):
         nuovo = self._chiedi_nome(t("winscp.rename"), default=v["nome"])
         if nuovo and nuovo != v["nome"]:
             try:
-                self._ftp.rename(v["path"], self.path.rstrip("/") + "/" + nuovo)
+                with self.ftp_lock:
+                    self._ftp.rename(v["path"], self.path.rstrip("/") + "/" + nuovo)
                 self.aggiorna()
             except Exception as e:
                 self._errore_ui(str(e))
@@ -1736,25 +1864,18 @@ class FtpRemotePanel(FilePanel):
     def _elimina(self, sel: list):
         nomi = ", ".join(v["nome"] for v in sel)
         if self._conferma(f"Eliminare dal remoto: {nomi}?"):
-            for v in sel:
-                try:
+            def _uno(v):
+                with self.ftp_lock:
                     if v["is_dir"]:
                         self._rmdir_ricorsivo(v["path"])
                     else:
                         self._ftp.delete(v["path"])
-                except Exception as e:
-                    self._errore_ui(str(e))
-            self.aggiorna()
+            self._elimina_async(sel, _uno)
 
     def _rmdir_ricorsivo(self, path: str):
-        """Elimina ricorsivamente directory via LIST."""
-        from pcm_logging import get_logger
-        _log = get_logger(__name__)
+        """Elimina ricorsivamente una directory via LIST. Gli errori si propagano."""
         righe = []
-        try:
-            self._ftp.retrlines(f"LIST {path}", righe.append)
-        except Exception:
-            righe = []
+        self._ftp.retrlines(f"LIST {path}", righe.append)
         for riga in righe:
             v = self._parse_list_line(riga, path)
             if not v:
@@ -1762,26 +1883,8 @@ class FtpRemotePanel(FilePanel):
             if v["is_dir"]:
                 self._rmdir_ricorsivo(v["path"])
             else:
-                try:
-                    self._ftp.delete(v["path"])
-                except Exception:
-                    _log.warning("Errore cancellazione remota FTP '%s'", v["path"], exc_info=True)
-        try:
-            self._ftp.rmd(path)
-        except Exception:
-            _log.warning("Errore rimozione directory remota FTP '%s'", path, exc_info=True)
-
-    def _errore_ui(self, msg: str):
-        GLib.idle_add(self._mostra_errore, msg)
-
-    def _mostra_errore(self, msg: str):
-        dlg = Gtk.MessageDialog(
-            transient_for=self.get_toplevel(), modal=True,
-            message_type=Gtk.MessageType.ERROR,
-            buttons=Gtk.ButtonsType.OK, text=msg
-        )
-        dlg.run()
-        dlg.destroy()
+                self._ftp.delete(v["path"])
+        self._ftp.rmd(path)
 
 
 # ---------------------------------------------------------------------------
@@ -1799,6 +1902,7 @@ class FtpWinScpWidget(Gtk.Box):
         self._profilo      = profilo
         self._ftp          = None       # connessione navigazione
         self._worker       = None       # FtpTransferWorker attivo
+        self._riavvia_coda = False      # job richiesti mentre il worker girava
         self._remote_panel = None
         self._stopped      = False      # True dopo chiudi_processo()
 
@@ -1917,15 +2021,40 @@ class FtpWinScpWidget(Gtk.Box):
         sel = self._local_panel.selezione()
         if not sel:
             return
+        base = self._remote_panel.path
+        self._prepara_jobs(lambda: self._espandi_upload(sel, base), self._esegui_jobs)
+
+    def _espandi_upload(self, sel: list, base: str) -> list:
         jobs = []
         for v in sel:
-            rpath = self._remote_panel.path.rstrip("/") + "/" + v["nome"]
+            rpath = base.rstrip("/") + "/" + v["nome"]
             if v["is_dir"]:
                 jobs += self._jobs_upload_dir_ftp(v["path"], rpath)
             else:
                 jobs.append(TransferJob("upload", v["path"], rpath,
                                         size=v["size"], nome=v["nome"]))
-        self._esegui_jobs(jobs)
+        return jobs
+
+    def _prepara_jobs(self, espandi, poi):
+        """Come in WinScpWidget: percorre gli alberi fuori dal thread GTK."""
+        def _finito(fn, arg):
+            if not self._stopped:
+                fn(arg)
+
+        def _lavoro():
+            try:
+                with self._remote_panel.ftp_lock:
+                    jobs = espandi()
+            except Exception as e:
+                GLib.idle_add(_finito, self._remote_panel._mostra_errore, str(e))
+                return
+            GLib.idle_add(_finito, poi, jobs)
+
+        threading.Thread(target=_lavoro, daemon=True).start()
+
+    def _metti_in_attesa(self, jobs: list):
+        for job in jobs:
+            self._coda.aggiungi_in_attesa(job)
 
     def _download_selezione(self):
         if not self._ftp or not self._remote_panel:
@@ -1933,15 +2062,22 @@ class FtpWinScpWidget(Gtk.Box):
         sel = self._remote_panel.selezione()
         if not sel:
             return
+        base = self._local_panel.path
+        self._prepara_jobs(lambda: self._espandi_download(sel, base), self._esegui_jobs)
+
+    def _espandi_download(self, sel: list, base: str) -> list:
         jobs = []
         for v in sel:
-            lpath = os.path.join(self._local_panel.path, v["nome"])
+            nome = os.path.basename(v["nome"])
+            if nome in ("", ".", ".."):
+                continue
+            lpath = os.path.join(base, nome)
             if v["is_dir"]:
                 jobs += self._jobs_download_dir_ftp(v["path"], lpath)
             else:
                 jobs.append(TransferJob("download", v["path"], lpath,
-                                        size=v["size"], nome=v["nome"]))
-        self._esegui_jobs(jobs)
+                                        size=v["size"], nome=nome))
+        return jobs
 
     def _accoda_upload(self, sel: list = None):
         """Aggiunge la selezione locale alla coda senza avviare il worker."""
@@ -1949,12 +2085,8 @@ class FtpWinScpWidget(Gtk.Box):
             return
         if sel is None:
             sel = self._local_panel.selezione()
-        for v in sel:
-            if not v["is_dir"]:
-                rpath = self._remote_panel.path.rstrip("/") + "/" + v["nome"]
-                job   = TransferJob("upload", v["path"], rpath,
-                                    size=v["size"], nome=v["nome"])
-                self._coda.aggiungi_in_attesa(job)
+        base = self._remote_panel.path
+        self._prepara_jobs(lambda: self._espandi_upload(sel, base), self._metti_in_attesa)
 
     def _accoda_download(self, sel: list = None):
         """Aggiunge la selezione remota alla coda senza avviare il worker."""
@@ -1962,18 +2094,15 @@ class FtpWinScpWidget(Gtk.Box):
             return
         if sel is None:
             sel = self._remote_panel.selezione()
-        for v in sel:
-            if not v["is_dir"]:
-                lpath = os.path.join(self._local_panel.path, v["nome"])
-                job   = TransferJob("download", v["path"], lpath,
-                                    size=v["size"], nome=v["nome"])
-                self._coda.aggiungi_in_attesa(job)
+        base = self._local_panel.path
+        self._prepara_jobs(lambda: self._espandi_download(sel, base), self._metti_in_attesa)
 
     def _avvia_coda(self):
         """Avvia il FtpTransferWorker con i job in attesa."""
         if self._stopped:
             return
         if self._worker and self._worker.is_alive():
+            self._riavvia_coda = True
             return
         jobs_in_attesa = self._coda.prendi_jobs_in_attesa()
         if not jobs_in_attesa:
@@ -1994,11 +2123,19 @@ class FtpWinScpWidget(Gtk.Box):
             ftp_factory           = self._ftp_factory,
             callback_progress     = _cb(self._coda.aggiorna_progress),
             callback_done         = _cb(self._coda.segna_completato),
-            callback_tutti_finiti = _cb(self._aggiorna_tutto),
+            callback_tutti_finiti = _cb(self._worker_finito),
+            in_pausa              = self._coda.is_in_pausa,
         )
         for idx, job in jobs_in_attesa:
             self._worker.aggiungi(idx, job)
         self._worker.start()
+
+    def _worker_finito(self):
+        self._worker = None
+        self._aggiorna_tutto()
+        if self._riavvia_coda:
+            self._riavvia_coda = False
+            self._avvia_coda()
 
     def _esegui_jobs(self, jobs: list):
         """Aggiunge jobs alla coda e avvia subito il worker."""
@@ -2041,17 +2178,13 @@ class FtpWinScpWidget(Gtk.Box):
             self._ftp.mkd(remote_dir)
         except Exception:
             pass  # directory già esistente
-        try:
-            for entry in os.scandir(local_dir):
-                rp = remote_dir.rstrip("/") + "/" + entry.name
-                if entry.is_dir(follow_symlinks=False):
-                    jobs += self._jobs_upload_dir_ftp(entry.path, rp)
-                else:
-                    sz = entry.stat().st_size
-                    jobs.append(TransferJob("upload", entry.path, rp,
-                                            size=sz, nome=entry.name))
-        except (PermissionError, OSError):
-            pass
+        for entry in os.scandir(local_dir):
+            rp = remote_dir.rstrip("/") + "/" + entry.name
+            if entry.is_dir(follow_symlinks=False):
+                jobs += self._jobs_upload_dir_ftp(entry.path, rp)
+            elif entry.is_file():   # esclude link rotti, socket e FIFO
+                jobs.append(TransferJob("upload", entry.path, rp,
+                                        size=entry.stat().st_size, nome=entry.name))
         return jobs
 
     def _jobs_download_dir_ftp(self, remote_dir: str, local_dir: str) -> list:
@@ -2059,10 +2192,7 @@ class FtpWinScpWidget(Gtk.Box):
         jobs = []
         os.makedirs(local_dir, exist_ok=True)
         righe = []
-        try:
-            self._ftp.retrlines(f"LIST {remote_dir}", righe.append)
-        except Exception:
-            return jobs
+        self._ftp.retrlines(f"LIST {remote_dir}", righe.append)
         for riga in righe:
             v = FtpRemotePanel._parse_list_line(riga, remote_dir)
             if not v:
@@ -2143,11 +2273,11 @@ class _SyncDialog(Gtk.Dialog):
         info_box.set_margin_top(8);    info_box.set_margin_bottom(4)
 
         lbl_l = Gtk.Label()
-        lbl_l.set_markup(f"<b>Locale:</b>  {self._local_path}")
+        lbl_l.set_markup(f"<b>Locale:</b>  {GLib.markup_escape_text(self._local_path)}")
         lbl_l.set_xalign(0.0)
         lbl_l.set_hexpand(True)
         lbl_r = Gtk.Label()
-        lbl_r.set_markup(f"<b>Remoto:</b>  {self._remote_path}")
+        lbl_r.set_markup(f"<b>Remoto:</b>  {GLib.markup_escape_text(self._remote_path)}")
         lbl_r.set_xalign(0.0)
         lbl_r.set_hexpand(True)
 
@@ -2273,25 +2403,22 @@ class _SyncDialog(Gtk.Dialog):
             GLib.idle_add(self._spinner.stop)
 
     def _scan_locale(self, path: str) -> dict:
-        """Ritorna {nome: (size, mtime)} per i file (non dir) in path."""
+        """Ritorna {nome: (size, mtime)} per i file (non dir) in path.
+
+        Gli errori si propagano: un elenco vuoto per errore farebbe apparire
+        tutto come "solo sull'altro lato", già selezionato per la copia."""
         result = {}
-        try:
-            for entry in os.scandir(path):
-                if entry.is_file(follow_symlinks=False):
-                    st = entry.stat()
-                    result[entry.name] = (st.st_size, st.st_mtime)
-        except (PermissionError, OSError):
-            pass
+        for entry in os.scandir(path):
+            if entry.is_file(follow_symlinks=False):
+                st = entry.stat()
+                result[entry.name] = (st.st_size, st.st_mtime)
         return result
 
     def _scan_remoto(self, path: str) -> dict:
         result = {}
-        try:
-            for attr in self._sftp.listdir_attr(path):
-                if not stat.S_ISDIR(attr.st_mode):
-                    result[attr.filename] = (attr.st_size or 0, attr.st_mtime or 0)
-        except Exception as e:
-            _get_log(__name__).debug("listdir SFTP fallito '%s': %s", path, e)
+        for attr in self._sftp.listdir_attr(path):
+            if stat.S_ISREG(attr.st_mode) and "/" not in attr.filename:
+                result[attr.filename] = (attr.st_size or 0, attr.st_mtime or 0)
         return result
 
     # ------------------------------------------------------------------
@@ -2300,6 +2427,7 @@ class _SyncDialog(Gtk.Dialog):
 
     def _popola(self, local: dict, remote: dict):
         self._store.clear()
+        self._locali, self._remoti = local, remote
         tutti = sorted(set(local) | set(remote))
 
         for nome in tutti:
@@ -2363,6 +2491,7 @@ class _SyncDialog(Gtk.Dialog):
 
     def _on_filtro_cambiato(self, _chk):
         self._filtered.refilter()
+        self._aggiorna_btn_ok()
 
     def _filtro_visibile(self, model, it, _data):
         stato = model.get_value(it, self._C_STATO)
@@ -2388,18 +2517,24 @@ class _SyncDialog(Gtk.Dialog):
             self._store.set_value(child_it, self._C_SEL, not val)
         self._aggiorna_btn_ok()
 
+    def _righe_visibili(self):
+        """Righe dello store che superano i filtri: le uniche su cui agire,
+        perché l'utente non può controllare ciò che non vede."""
+        return [row for row in self._store
+                if self._filtro_visibile(self._store, row.iter, None)]
+
     def _set_tutti(self, val: bool):
-        for row in self._store:
-            row[self._C_SEL] = val
+        for row in self._righe_visibili():
+            row[self._C_SEL] = val and row[self._C_STATO] != "Uguale"
         self._aggiorna_btn_ok()
 
     def _inverti_selezione(self):
-        for row in self._store:
-            row[self._C_SEL] = not row[self._C_SEL]
+        for row in self._righe_visibili():
+            row[self._C_SEL] = not row[self._C_SEL] and row[self._C_STATO] != "Uguale"
         self._aggiorna_btn_ok()
 
     def _aggiorna_btn_ok(self):
-        n = sum(1 for row in self._store if row[self._C_SEL])
+        n = sum(1 for row in self._righe_visibili() if row[self._C_SEL])
         self.set_response_sensitive(Gtk.ResponseType.OK, n > 0)
         self._set_status(f"{self._store.iter_n_children(None)} file — {n} selezionati")
 
@@ -2412,7 +2547,7 @@ class _SyncDialog(Gtk.Dialog):
 
     def get_jobs(self) -> list:
         jobs = []
-        for row in self._store:
+        for row in self._righe_visibili():
             if not row[self._C_SEL]:
                 continue
             nome  = row[self._C_NOME]
@@ -2421,17 +2556,17 @@ class _SyncDialog(Gtk.Dialog):
             remote_file = self._remote_path.rstrip("/") + "/" + nome
 
             if "→" in dir_s:  # locale → remoto (upload)
-                size = os.path.getsize(local_file) if os.path.isfile(local_file) else 0
-                jobs.append(TransferJob("upload", local_file, remote_file,
-                                        size=size, nome=nome))
+                size, mtime = self._locali[nome]
+                job = TransferJob("upload", local_file, remote_file, size=size, nome=nome)
             elif "←" in dir_s:  # remoto → locale (download)
-                try:
-                    attr = self._sftp.stat(remote_file)
-                    size = attr.st_size or 0
-                except Exception:
-                    size = 0
-                jobs.append(TransferJob("download", remote_file, local_file,
-                                        size=size, nome=nome))
+                size, mtime = self._remoti[nome]
+                job = TransferJob("download", remote_file, local_file, size=size, nome=nome)
+            else:
+                continue
+            # Senza la data originale il file appena copiato risulterebbe
+            # "Modificato" al confronto successivo.
+            job.mtime = int(mtime)
+            jobs.append(job)
         return jobs
 
 

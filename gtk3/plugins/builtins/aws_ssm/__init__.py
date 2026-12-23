@@ -2,6 +2,7 @@
 AWS SSM Plugin for PCM - Connect to EC2 instances via AWS Systems Manager.
 Requires: awscli + session-manager-plugin installed on the system.
 """
+import json
 import shutil
 import shlex
 from typing import Optional
@@ -55,7 +56,7 @@ class AwsSsmPlugin(ProtocolPlugin):
             args.extend(["--profile", profile])
         if startup_cmd:
             args.extend(["--document-name", "AWS-StartInteractiveCommand",
-                         "--parameters", f'{{"command":["{shlex.quote(startup_cmd)}"]}}'])
+                         "--parameters", json.dumps({"command": [startup_cmd]})])
 
         return " ".join(shlex.quote(a) for a in args), "embedded"
 

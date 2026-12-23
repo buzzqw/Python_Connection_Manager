@@ -42,6 +42,20 @@ def _pb(name: str, size: int = 16) -> GdkPixbuf.Pixbuf | None:
     return None
 
 
+def sftp_rmtree(sftp, path: str):
+    """Elimina una directory remota con tutto il contenuto.
+
+    I link simbolici vengono rimossi senza seguirli; il primo errore si
+    propaga, così il chiamante può riferirlo invece di fingere un successo."""
+    for attr in sftp.listdir_attr(path):
+        figlio = posixpath.join(path, attr.filename)
+        if stat.S_ISDIR(attr.st_mode):
+            sftp_rmtree(sftp, figlio)
+        else:
+            sftp.remove(figlio)
+    sftp.rmdir(path)
+
+
 class SftpBrowserWidget(Gtk.Box):
     """Browser SFTP laterale stile MobaXterm (GTK3)."""
 
@@ -176,13 +190,12 @@ class SftpBrowserWidget(Gtk.Box):
     def _connetti(self):
         import socket as _socket
 
-        host = self._profilo.get("host", "")
+        host = str(self._profilo.get("host", "")).strip("[]")
         if not host:
             GLib.idle_add(self._set_status, "Host non configurato")
             return
 
-        port = int(self._profilo.get("port", 22))
-        pkey = self._profilo.get("private_key", "")
+        port = int(self._profilo.get("port") or 22)
 
         # Per VNC/RDP la password del profilo è quella VNC/RDP, non SSH.
         proto = self._profilo.get("protocol", "ssh")
@@ -216,16 +229,11 @@ class SftpBrowserWidget(Gtk.Box):
 
         GLib.idle_add(self._set_status, f"Connessione SSH {user}@{host}:{port}…")
         try:
-            from session_command import make_ssh_client
+            from session_command import make_ssh_client, ssh_connect_kwargs
             ssh = make_ssh_client(self._profilo, confirm_host_key=self._conferma_host_key)
 
-            kwargs = {"hostname": host, "port": port, "username": user, "timeout": 10}
-            if pkey and os.path.isfile(pkey):
-                kwargs["key_filename"] = pkey
-            elif pwd:
-                kwargs["password"] = pwd
-
-            ssh.connect(**kwargs)
+            ssh.connect(**ssh_connect_kwargs(
+                {**self._profilo, "host": host, "user": user, "password": pwd}, port=port))
             sftp = ssh.open_sftp()
             if self._chiuso:
                 # Il pannello è stato chiuso mentre connect() era in corso:
@@ -672,12 +680,25 @@ class SftpBrowserWidget(Gtk.Box):
         def _recursive(rem, loc):
             os.makedirs(loc, exist_ok=True)
             for attr in self._sftp.listdir_attr(rem):
+                # Il nome arriva dal server: non deve poter uscire da `loc`.
+                if attr.filename in ("", ".", "..") or "/" in attr.filename:
+                    continue
                 r = rem + "/" + attr.filename
                 l = os.path.join(loc, attr.filename)
                 if stat.S_ISDIR(attr.st_mode):
                     _recursive(r, l)
-                else:
-                    self._sftp.get(r, l)
+                    continue
+                if stat.S_ISLNK(attr.st_mode):
+                    # Un link rotto o a cartella (possibile ciclo) farebbe
+                    # fallire l'intero scaricamento.
+                    try:
+                        if not stat.S_ISREG(self._sftp.stat(r).st_mode):
+                            continue
+                    except OSError:
+                        continue
+                elif not stat.S_ISREG(attr.st_mode):
+                    continue   # FIFO, socket e device
+                self._sftp.get(r, l)
 
         try:
             _recursive(remote, local_dir)
@@ -722,22 +743,34 @@ class SftpBrowserWidget(Gtk.Box):
             if it is None:
                 return
             nome = model.get_value(it, 1)
+        is_dir = any(row[1] == nome and row[4] for row in self._store)
 
         confirm = Gtk.MessageDialog(
             transient_for=self.get_toplevel(),
             modal=True,
-            message_type=Gtk.MessageType.QUESTION,
+            message_type=Gtk.MessageType.WARNING if is_dir else Gtk.MessageType.QUESTION,
             buttons=Gtk.ButtonsType.YES_NO,
             text=t("sftp.delete_confirm").format(name=nome)
         )
-        if confirm.run() == Gtk.ResponseType.YES:
-            try:
-                path = self._cwd + "/" + nome
-                self._sftp.remove(path)
-                self._naviga(self._cwd)
-            except Exception as e:
-                self._set_status(t("sftp.err_delete").format(e=e))
+        if is_dir:
+            confirm.format_secondary_text(t("sftp.delete_dir_note"))
+        risposta = confirm.run()
         confirm.destroy()
+        if risposta == Gtk.ResponseType.YES:
+            threading.Thread(
+                target=self._elimina_remoto,
+                args=(posixpath.join(self._cwd, nome), is_dir), daemon=True).start()
+
+    def _elimina_remoto(self, path: str, is_dir: bool):
+        try:
+            if is_dir:
+                sftp_rmtree(self._sftp, path)
+            else:
+                self._sftp.remove(path)
+        except Exception as e:
+            GLib.idle_add(self._set_status, t("sftp.err_delete").format(e=e))
+            return
+        GLib.idle_add(self._naviga, self._cwd)
 
     def _on_rename(self, nome: str):
         if not self._sftp:

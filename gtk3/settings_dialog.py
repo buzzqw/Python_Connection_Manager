@@ -5,6 +5,7 @@ Gtk.Dialog con Gtk.Notebook (tab).
 Tab: Generale, Terminale, SSH, Scorciatoie.
 """
 
+import copy
 import os
 
 import gi
@@ -28,7 +29,8 @@ class SettingsDialog(Gtk.Dialog):
             destroy_with_parent=True
         )
         self.set_default_size(580, 520)
-        self._settings = config_manager.load_settings()
+        # Copia: load_settings() restituisce la cache condivisa.
+        self._settings = copy.deepcopy(config_manager.load_settings())
         self._init_ui()
         self._popola()
         self.show_all()
@@ -143,6 +145,10 @@ class SettingsDialog(Gtk.Dialog):
         # Audit log
         self.chk_audit_log = Gtk.CheckButton(label=t("settings.general.audit_log"))
         grid.attach(self.chk_audit_log, 0, row, 2, 1); row += 1
+
+        self.spin_auto_lock = Gtk.SpinButton.new_with_range(0, 1440, 1)
+        self.spin_auto_lock.set_tooltip_text(t("settings.general.auto_lock_tt"))
+        self._form_row(t("settings.general.auto_lock"), self.spin_auto_lock, grid, row); row += 1
 
         self.chk_backups = Gtk.CheckButton(label=t("settings.general.backups"))
         grid.attach(self.chk_backups, 0, row, 2, 1); row += 1
@@ -330,7 +336,8 @@ class SettingsDialog(Gtk.Dialog):
         btn_add.connect("clicked",  lambda _: self._cred_aggiungi())
         btn_edit.connect("clicked", lambda _: self._cred_modifica())
         btn_del.connect("clicked",  lambda _: self._cred_elimina())
-        for b in (btn_add, btn_edit, btn_del):
+        self._cred_buttons = (btn_add, btn_edit, btn_del)
+        for b in self._cred_buttons:
             btn_box.pack_start(b, False, False, 0)
         box.pack_start(btn_box, False, False, 0)
 
@@ -682,6 +689,7 @@ class SettingsDialog(Gtk.Dialog):
         self.chk_restore_sessions.set_active(g.get("restore_sessions_on_start", False))
         self.chk_sidebar_status.set_active(g.get("sidebar_status", True))
         self.chk_audit_log.set_active(g.get("audit_log_enabled", False))
+        self.spin_auto_lock.set_value(int(g.get("auto_lock_minutes", 15)))
         backup_s = self._settings.get("backups", {})
         self.chk_backups.set_active(backup_s.get("enabled", True))
         self.spin_backup_count.set_value(int(backup_s.get("max_files", 10)))
@@ -745,13 +753,19 @@ class SettingsDialog(Gtk.Dialog):
 
         # Credenziali
         self._cred_store.clear()
-        for p in self._settings.get("credential_profiles", []):
+        for p in config_manager.load_credential_profiles():
             self._cred_store.append([
                 p.get("name", ""),
                 p.get("user", ""),
                 p.get("domain", ""),
-                crypto_manager.decrypt_field(p.get("password", "")),
+                p.get("password", ""),
             ])
+        # Con PCM bloccato le password restano ENC: si possono conservare così
+        # come sono, ma non mostrare né sostituire.
+        bloccate = crypto_manager.is_enabled() and not crypto_manager.is_unlocked()
+        for b in self._cred_buttons:
+            b.set_sensitive(not bloccate)
+            b.set_tooltip_text(t("settings.cred.locked") if bloccate else None)
 
     @staticmethod
     def _set_combo_text(combo: Gtk.ComboBoxText, value: str):
@@ -774,6 +788,7 @@ class SettingsDialog(Gtk.Dialog):
         s["general"]["confirm_on_exit"]          = self.chk_confirm_exit.get_active()
         s["general"]["tray_enabled"]             = self.chk_tray.get_active()
         s["general"]["audit_log_enabled"]        = self.chk_audit_log.get_active()
+        s["general"]["auto_lock_minutes"]        = int(self.spin_auto_lock.get_value())
         s["general"]["restore_sessions_on_start"] = self.chk_restore_sessions.get_active()
         s["general"]["sidebar_status"]           = self.chk_sidebar_status.get_active()
         s["backups"] = {
@@ -840,4 +855,12 @@ class SettingsDialog(Gtk.Dialog):
             })
         s["credential_profiles"] = profiles
 
-        config_manager.save_settings(s)
+        if not config_manager.save_settings(s):
+            dlg = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.OK,
+                text=t("settings.save_failed"),
+            )
+            dlg.run()
+            dlg.destroy()

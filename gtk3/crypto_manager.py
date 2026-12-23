@@ -86,11 +86,6 @@ def _load_settings() -> dict:
     return config_manager.load_settings()
 
 
-def _save_settings(s: dict):
-    import config_manager
-    return config_manager.save_settings(s)
-
-
 # ---------------------------------------------------------------------------
 # API pubblica — stato
 # ---------------------------------------------------------------------------
@@ -140,16 +135,14 @@ def _get_salt() -> bytes:
 def setup(password: str):
     """
     Configura la cifratura per la prima volta (o dopo disable()).
-    Genera un nuovo salt, deriva la chiave, salva la configurazione.
-    NON cifra i profili esistenti — lo fa config_manager dopo.
+    Genera un nuovo salt, deriva la chiave e cifra subito tutte le credenziali
+    già salvate. Solleva CryptoError se il salvataggio non riesce.
     """
-    global _KEY
-    s, key = _new_crypto_settings(password, _load_settings())
-    if not _save_settings(s):
+    if not password:
+        raise CryptoError("Password master vuota")
+    settings, key = _new_crypto_settings(password, _load_settings())
+    if not _replace_key(None, key, settings):
         raise CryptoError("Impossibile salvare la configurazione di cifratura")
-
-    with _lock:
-        _KEY = key
 
 
 def _new_crypto_settings(password: str, settings: dict) -> tuple[dict, bytes]:
@@ -230,69 +223,92 @@ def lock():
     config_manager._invalidate_caches()
 
 
-def change_password(old_password: str, new_password: str) -> bool:
-    """
-    Cambia la password master:
-    1. Verifica la vecchia password
-    2. Decifra tutti i profili
-    3. Genera nuovo salt, deriva nuova chiave
-    4. Ricifra tutti i profili
-    Restituisce True se riuscito.
-    """
+def _map_secrets(profiles: dict, settings: dict, convert) -> tuple[dict, dict]:
+    """Applica convert() a ogni segreto salvato da PCM, su copie dei dati.
+
+    È l'unico elenco dei posti in cui vive una credenziale: sessioni, tunnel,
+    profili credenziali e associazione KeePassXC. Chi cambia la chiave deve
+    passare di qui, o i valori dimenticati diventano indecifrabili."""
+    def _fields(item, fields):
+        if not isinstance(item, dict):
+            return item
+        return {k: convert(v) if k in fields and isinstance(v, str) else v
+                for k, v in item.items()}
+
+    profiles = {n: _fields(p, _FIELDS_TO_ENCRYPT) for n, p in profiles.items()}
+    settings = copy.deepcopy(settings)
+    if isinstance(settings.get("tunnels"), list):
+        settings["tunnels"] = [_fields(x, _FIELDS_TO_ENCRYPT) for x in settings["tunnels"]]
+    if isinstance(settings.get("credential_profiles"), list):
+        settings["credential_profiles"] = [
+            _fields(x, ("password",)) for x in settings["credential_profiles"]]
+    if isinstance(settings.get("keepassxc_assoc"), dict):
+        settings["keepassxc_assoc"] = _fields(settings["keepassxc_assoc"], ("idKey",))
+    return profiles, settings
+
+
+def _converter(old_key: bytes | None, new_key: bytes | None):
+    """Funzione che porta un valore da old_key a new_key (None = in chiaro).
+
+    I token già indecifrabili con la vecchia chiave restano invariati: non
+    sono peggiorabili e non devono impedire l'operazione sugli altri."""
+    Fernet, InvalidToken, _, __ = _get_fernet()
+    old = Fernet(old_key) if old_key else None
+    new = Fernet(new_key) if new_key else None
+
+    def convert(value: str) -> str:
+        if not value:
+            return value
+        if value.startswith(_ENC_PREFIX):
+            if old is None:
+                return value
+            try:
+                value = old.decrypt(value[len(_ENC_PREFIX):].encode("ascii")).decode("utf-8")
+            except (InvalidToken, UnicodeError):
+                return value
+        if new is None:
+            return value
+        return _ENC_PREFIX + new.encrypt(value.encode("utf-8")).decode("ascii")
+
+    return convert
+
+
+def _replace_key(old_key: bytes | None, new_key: bytes | None, settings: dict) -> bool:
     global _KEY
     import config_manager
-
-    if not unlock(old_password):
+    # Dal file grezzo, non da load_profiles(): deve includere anche le voci
+    # che la validazione nasconde (es. sessioni di un plugin disattivato).
+    profiles, settings = _map_secrets(
+        config_manager.load_raw_profiles(), settings, _converter(old_key, new_key))
+    if not config_manager.replace_crypto_state(profiles, settings):
         return False
-
-    # Decifra tutti i profili con la vecchia chiave
-    profili = config_manager.load_profiles()   # già decifrati da load_profiles
-
-    old_key = _KEY
-    new_settings, new_key = _new_crypto_settings(new_password, _load_settings())
     with _lock:
         _KEY = new_key
-    try:
-        encrypted_profiles = {
-            nome: encrypt_profile(profilo) for nome, profilo in profili.items()
-        }
-    except Exception:
-        with _lock:
-            _KEY = old_key
-        return False
-
-    if not config_manager.replace_crypto_state(encrypted_profiles, new_settings):
-        with _lock:
-            _KEY = old_key
-        return False
+    config_manager._invalidate_caches()
     return True
+
+
+def change_password(old_password: str, new_password: str) -> bool:
+    """
+    Cambia la password master: verifica la vecchia, genera un nuovo salt e
+    ricifra ogni credenziale salvata. Restituisce True se riuscito.
+    """
+    if not new_password or not unlock(old_password):
+        return False
+    new_settings, new_key = _new_crypto_settings(new_password, _load_settings())
+    return _replace_key(_KEY, new_key, new_settings)
 
 
 def disable(password: str) -> bool:
     """
-    Disabilita la cifratura:
-    1. Verifica la password
-    2. Decifra tutti i profili
-    3. Salva in chiaro
-    4. Rimuove configurazione crypto da settings
-    Restituisce True se riuscito.
+    Disabilita la cifratura: verifica la password, riporta in chiaro ogni
+    credenziale e rimuove la configurazione crypto. True se riuscito.
     """
-    global _KEY
-    import config_manager
-
     if not unlock(password):
         return False
-
-    # Decifra tutti i profili
-    profili = config_manager.load_profiles()   # load_profiles decifra
-
     new_settings = copy.deepcopy(_load_settings())
     new_settings.pop("crypto", None)
-    if not config_manager.replace_crypto_state(profili, new_settings):
-        return False
-    with _lock:
-        _KEY = None
-    return True
+    return _replace_key(_KEY, None, new_settings)
 
 
 # ---------------------------------------------------------------------------

@@ -99,10 +99,20 @@ def scan_range(
                 yield result
 
 
+def protocol_for_port(port: int) -> str:
+    """Protocollo più probabile per una porta aperta (SSH se non è nota)."""
+    port = int(port)
+    if 5900 <= port <= 5999:
+        return "vnc"
+    return {23: "telnet", 3389: "rdp"}.get(port, "ssh")
+
+
 def profile_for_result(result: dict, protocol: str) -> tuple[str, dict]:
     """Convert a selected scan result into a PCM profile."""
     host = str(result["host"])
     port = str(result["port"])
+    if protocol == "auto":
+        protocol = protocol_for_port(result["port"])
     if protocol == "file_transfer":
         data = {"protocol": protocol, "ft_protocol": "SFTP"}
     else:
