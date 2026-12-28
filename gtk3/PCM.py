@@ -3472,6 +3472,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self._reset_auto_lock()
             self._riapplica_accels()
             self._applica_impostazioni_tray()
+            self._pannello.applica_impostazioni_reach()
             _tr.init_from_settings()
             self._propaga_copy_on_select(
                 self._settings.get("terminal", {}).get("copy_on_select", False))

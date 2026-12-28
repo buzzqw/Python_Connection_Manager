@@ -364,6 +364,8 @@ DEFAULT_SETTINGS = {
         "audit_log_enabled": False,
         "log_level": "INFO",
         "auto_lock_minutes": 15,
+        "sidebar_status": True,
+        "sidebar_status_minutes": 10,
     },
     "backups": {
         "enabled": True,

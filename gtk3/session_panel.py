@@ -80,18 +80,21 @@ class SessionPanel(Gtk.Box):
         self._profili: dict = {}
         self._open_sessions: set = set()
         self._reach: dict = {}          # nome -> bool (raggiungibilita' host:porta)
-        self._reach_enabled = bool(
-            config_manager.load_settings().get("general", {}).get("sidebar_status", True))
+        self._reach_esiti: dict = {}    # (host, porta) -> (istante del controllo, bool)
+        self._reach_sveglia = threading.Event()
+        self._reach_visibile = False
         self._chiusi: set = set()       # gruppi richiusi dall'utente
         self._in_ricostruzione = False
         self._reach_stop = False
         self._init_ui()
         self._tree.connect("row-collapsed", self._on_gruppo_aperto_chiuso, True)
         self._tree.connect("row-expanded", self._on_gruppo_aperto_chiuso, False)
-        self.connect("destroy", lambda *_: setattr(self, "_reach_stop", True))
+        self.connect("destroy", self._reach_ferma)
+        self.connect("map", lambda *_: self._reach_visibilita(True))
+        self.connect("unmap", lambda *_: self._reach_visibilita(False))
         self.aggiorna()
-        if self._reach_enabled:
-            threading.Thread(target=self._reach_loop, daemon=True).start()
+        self.applica_impostazioni_reach()
+        threading.Thread(target=self._reach_loop, daemon=True).start()
 
     # ------------------------------------------------------------------
     # UI
@@ -498,7 +501,9 @@ class SessionPanel(Gtk.Box):
     # Raggiungibilita' host (pallino in sidebar) e tooltip
     # ------------------------------------------------------------------
 
-    _REACH_INTERVAL = 60
+    # Ogni controllo apre e chiude una connessione TCP, che il server registra
+    # come tentativo interrotto: se frequenti, fail2ban e simili bloccano l'IP.
+    _REACH_TICK = 5             # secondi tra due verifiche di cosa e' scaduto
     _REACH_SKIP_PROTO = {"serial", "exec", "local"}
 
     def _reach_dot(self, nome: str) -> str:
@@ -520,35 +525,72 @@ class SessionPanel(Gtk.Box):
                 continue
             porta = d.get("port") or _DEFAULT_PORT.get(d.get("protocol", "ssh"), 22)
             try:
-                targets[nome] = (host, int(porta))
+                targets[nome] = (host.lower(), int(porta))
             except (TypeError, ValueError):
                 pass
         return targets
+
+    def applica_impostazioni_reach(self):
+        """Legge le impostazioni del controllo host: valgono subito."""
+        g = config_manager.load_settings().get("general", {})
+        try:
+            minuti = int(g.get("sidebar_status_minutes", 10))
+        except (TypeError, ValueError):
+            minuti = 10
+        self._reach_interval = max(1, minuti) * 60
+        self._reach_enabled = bool(g.get("sidebar_status", True))
+        if not self._reach_enabled and self._reach:
+            self._reach = {}
+            self._reach_refresh()
+        self._reach_sveglia.set()
+
+    def _reach_scaduti(self, targets: dict, adesso: float) -> set:
+        """Coppie (host, porta) da controllare ora, una volta sola ciascuna
+        anche se usate da piu' sessioni."""
+        if not self._reach_enabled or not self._reach_visibile:
+            return set()
+        return {
+            dest for dest in targets.values()
+            if dest not in self._reach_esiti
+            or adesso - self._reach_esiti[dest][0] >= self._reach_interval
+        }
 
     def _reach_loop(self):
         import socket
         from concurrent.futures import ThreadPoolExecutor
 
-        def _check(item):
-            nome, (host, porta) = item
+        def _check(dest):
             try:
-                with socket.create_connection((host, porta), timeout=1.5):
-                    return nome, True
+                with socket.create_connection(dest, timeout=1.5):
+                    return dest, True
             except OSError:
-                return nome, False
+                return dest, False
 
         while not self._reach_stop:
-            targets = dict(self._reach_targets())
-            if targets:
+            self._reach_sveglia.clear()
+            targets = self._reach_targets()
+            scaduti = self._reach_scaduti(targets, time.monotonic())
+            if scaduti:
                 with ThreadPoolExecutor(max_workers=8) as ex:
-                    risultati = dict(ex.map(_check, targets.items()))
-                if risultati != self._reach:
+                    for dest, ok in ex.map(_check, scaduti):
+                        self._reach_esiti[dest] = (time.monotonic(), ok)
+            if self._reach_enabled:
+                risultati = {nome: self._reach_esiti[dest][1]
+                             for nome, dest in targets.items() if dest in self._reach_esiti}
+                if risultati != self._reach and not self._reach_stop:
                     self._reach = risultati
                     GLib.idle_add(self._reach_refresh)
-            for _ in range(self._REACH_INTERVAL * 2):
-                if self._reach_stop:
-                    return
-                time.sleep(0.5)
+            self._reach_sveglia.wait(self._REACH_TICK)
+
+    def _reach_visibilita(self, visibile: bool):
+        # Con PCM nel tray o la sidebar chiusa nessuno vede i pallini.
+        self._reach_visibile = visibile
+        if visibile:
+            self._reach_sveglia.set()
+
+    def _reach_ferma(self, *_args):
+        self._reach_stop = True
+        self._reach_sveglia.set()
 
     def _reach_refresh(self):
         self._ricostruisci(self._search.get_text())

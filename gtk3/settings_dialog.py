@@ -10,7 +10,7 @@ import os
 
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk
+from gi.repository import Gtk, GObject
 
 import config_manager
 import crypto_manager
@@ -178,6 +178,13 @@ class SettingsDialog(Gtk.Dialog):
         self.chk_sidebar_status = Gtk.CheckButton(label=t("settings.general.sidebar_status"))
         self.chk_sidebar_status.set_tooltip_text(t("settings.general.sidebar_status_tt"))
         grid.attach(self.chk_sidebar_status, 0, row, 2, 1); row += 1
+
+        self.spin_sidebar_status = Gtk.SpinButton.new_with_range(1, 1440, 1)
+        self.spin_sidebar_status.set_tooltip_text(t("settings.general.sidebar_status_tt"))
+        self.chk_sidebar_status.bind_property(
+            "active", self.spin_sidebar_status, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+        self._form_row(t("settings.general.sidebar_status_minutes"),
+                       self.spin_sidebar_status, grid, row); row += 1
 
         self.chk_dark_mode = Gtk.CheckButton(label=t("settings.general.dark_mode"))
         self.chk_dark_mode.set_tooltip_text(t("settings.general.dark_mode_tt"))
@@ -688,6 +695,7 @@ class SettingsDialog(Gtk.Dialog):
         self.chk_tray.set_active(g.get("tray_enabled", True))
         self.chk_restore_sessions.set_active(g.get("restore_sessions_on_start", False))
         self.chk_sidebar_status.set_active(g.get("sidebar_status", True))
+        self.spin_sidebar_status.set_value(int(g.get("sidebar_status_minutes", 10)))
         self.chk_audit_log.set_active(g.get("audit_log_enabled", False))
         self.spin_auto_lock.set_value(int(g.get("auto_lock_minutes", 15)))
         backup_s = self._settings.get("backups", {})
@@ -791,6 +799,7 @@ class SettingsDialog(Gtk.Dialog):
         s["general"]["auto_lock_minutes"]        = int(self.spin_auto_lock.get_value())
         s["general"]["restore_sessions_on_start"] = self.chk_restore_sessions.get_active()
         s["general"]["sidebar_status"]           = self.chk_sidebar_status.get_active()
+        s["general"]["sidebar_status_minutes"]   = int(self.spin_sidebar_status.get_value())
         s["backups"] = {
             "enabled": self.chk_backups.get_active(),
             "max_files": int(self.spin_backup_count.get_value()),
